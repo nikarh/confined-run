@@ -18,7 +18,8 @@ from elsewhere (an extension, a debugging port, another profile folder), and no 
 
 The file is TOML. It belongs to the administrator: the package doesn't install it, it has an example in
 _/usr/share/doc/confined-run/examples/programs.toml_. The server reads it again for each start, so a change applies to
-the next one. It should be writable by root only.
+the next one. It should be writable by root only. *server --check* (see *confined-run*(1)) finds the errors in it
+without starting anything.
 
 # PROGRAMS
 

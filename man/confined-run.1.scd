@@ -14,6 +14,8 @@ _program_ [_argument_...]
 
 */usr/lib/confined-run/server* *--session* _command_ [_argument_...]
 
+*/usr/lib/confined-run/server* *--check* [_file_]
+
 */usr/lib/confined-run/server* *--help*|*--version*
 
 # DESCRIPTION
@@ -86,6 +88,13 @@ the command and the environment of the config. For a program with *session-bus* 
 
 The filter and the compositor's socket stop when the program ends. The server's messages go to its standard error.
 
+*server --check* [_file_] checks a config, by default _/etc/confined-run/programs.toml_, without starting anything:
+that it is TOML, every key of every program and its type, that the lists, the environment groups and the variables
+used exist, that each *start* begins with an absolute path, that every regular expression compiles, and that no plain
+program is the client itself. It reads the files of *[vars]*; one that can't be read or matched there is a warning,
+since the package it comes from may not be installed yet. Warnings go to standard error and don't fail the check. Run
+it after each change: the server reads the config at each start, so an error shows only when a program is started.
+
 # OPTIONS
 
 *--help*
@@ -99,6 +108,9 @@ The filter and the compositor's socket stop when the program ends. The server's 
 
 *--session* _command_ [_argument_...]
 	The server: start _command_ as the session and serve until it ends.
+
+*--check* [_file_]
+	The server: check a config and exit, see *THE SERVER*.
 
 # SETTING IT UP
 
@@ -143,7 +155,8 @@ executes the plain program, that program's status is the client's. Otherwise:
 *127*
 	The plain program doesn't exist, or the first word of the program's *start* couldn't be executed.
 
-*server --help* and *--version* exit with 0, and with a usage error with 2. *server --session* becomes the session, so
+*server --help* and *--version* exit with 0, and with a usage error with 2. *server --check* exits with 0 for a valid
+config (warnings or not), and with 1 for an invalid one or one that can't be read. *server --session* becomes the session, so
 its status is the session's.
 
 # FILES
@@ -186,6 +199,10 @@ Make *keepassxc* start through the launcher, once it has a table in the config:
 A greetd session that starts sway with the launcher (_/usr/share/wayland-sessions/_):
 
 	Exec=/usr/lib/confined-run/server --session /usr/bin/sway
+
+Check the config after a change:
+
+	/usr/lib/confined-run/server --check
 
 What the profiles refused:
 
