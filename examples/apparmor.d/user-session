@@ -9,7 +9,9 @@
 # Not loaded by the package: copy it to /etc/apparmor.d and adapt it. Parse without loading:
 #   apparmor_parser -Q -K /etc/apparmor.d/user-session
 
-abi <abi/4.0>,
+# AppArmor 5.0: with an older ABI the kernel doesn't apply the rule for the launcher's address (unix sockets), and
+# priority= needs 4.1
+abi <abi/5.0>,
 include <tunables/global>
 include <tunables/confined-run>
 
@@ -47,8 +49,7 @@ profile user-session flags=(attach_disconnected, mediate_deleted) {
   audit deny pivot_root @{confined_run_home}/,
   audit deny @{confined_run_parents}/ w,
   audit deny /{,newroot/}home/*/ w,
-  # Sandboxes such as Flatpak's mount home, or a folder above the data, under its own name. Rule priorities need
-  # AppArmor 4.1 or later
+  # Sandboxes such as Flatpak's mount home, or a folder above the data, under its own name
   priority=1 mount @{confined_run_home}/ -> /{,newroot/}home/*/,
   priority=1 mount @{confined_run_home}/.cache/ -> /{,newroot/}home/*/.cache/,
   # The new mount calls (open_tree, move_mount) don't say what they mount. With this, mount(8) needs

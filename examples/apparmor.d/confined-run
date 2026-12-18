@@ -5,7 +5,7 @@
 # Not loaded by the package: copy it to /etc/apparmor.d and adapt it. Parse without loading:
 #   apparmor_parser -Q -K /etc/apparmor.d/confined-run
 
-abi <abi/4.0>,
+abi <abi/5.0>,
 include <tunables/global>
 include <tunables/confined-run>
 

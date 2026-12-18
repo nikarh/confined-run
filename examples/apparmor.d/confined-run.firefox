@@ -11,7 +11,7 @@
 # Parse without loading:
 #   apparmor_parser -Q -K /etc/apparmor.d/confined-run.firefox
 
-abi <abi/4.0>,
+abi <abi/5.0>,
 include <tunables/global>
 include <tunables/confined-run>
 
