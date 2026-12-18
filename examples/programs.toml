@@ -1,0 +1,170 @@
+# /etc/confined-run/programs.toml: the programs that confined-run starts in their own AppArmor profile, and what each
+# may get from whoever asks for it. The server reads it again for each start, so a change applies at once. The full
+# reference is confined-run.toml(5).
+#
+# A program is only as confined as what the caller can pass to it. Allow no option that loads other code or reads the
+# private data from elsewhere (--load-extension, --remote-debugging-port, --user-data-dir, a profile folder), and no
+# variable that does (LD_PRELOAD, NODE_OPTIONS, another HOME). A start with an argument that isn't allowed gets the
+# plain program instead: that still works, for example with a temporary profile, but in the profile of whoever started
+# it, so without the private data.
+#
+# For each [program.<name>]:
+#   - a link /usr/local/bin/<name> -> /usr/bin/confined-run, earlier in PATH than the real program,
+#   - a "px" rule for the first word of "start" in the AppArmor profile confined-run, to the program's own profile.
+# Point desktop entries and D-Bus service files that start the program by its full path at the link instead.
+
+# Variables read from a file, for paths that change with a package's version. Used as {electron} below
+[vars.electron]
+# The Electron that Arch Linux's code package runs on, from the script /usr/bin/code-oss
+file = "/usr/bin/code-oss"
+match = '^name=(electron\d+)'
+value = "/usr/lib/{1}/electron"
+
+[lists]
+# A web address or a file to open
+page = ['(https?|file|mailto):.*', 'about:blank', '/.*', '[^-:][^:]*']
+# What the desktop programs may use on the session bus: notifications, the screen saver, and those parts of the
+# desktop portal that don't start or install other programs (not Background or DynamicLauncher)
+app-bus = [
+    "--talk=org.freedesktop.Notifications",
+    "--talk=org.freedesktop.ScreenSaver",
+    "--talk=org.freedesktop.FileManager1",
+    "--call=org.freedesktop.portal.Desktop=org.freedesktop.portal.OpenURI.*@/org/freedesktop/portal/desktop",
+    "--call=org.freedesktop.portal.Desktop=org.freedesktop.portal.ScreenCast.*@/org/freedesktop/portal/desktop",
+    "--call=org.freedesktop.portal.Desktop=org.freedesktop.portal.Camera.*@/org/freedesktop/portal/desktop",
+    "--call=org.freedesktop.portal.Desktop=org.freedesktop.portal.Settings.*@/org/freedesktop/portal/desktop",
+    "--call=org.freedesktop.portal.Desktop=org.freedesktop.portal.Inhibit.*@/org/freedesktop/portal/desktop",
+    "--call=org.freedesktop.portal.Desktop=org.freedesktop.portal.Print.*@/org/freedesktop/portal/desktop",
+    "--call=org.freedesktop.portal.Desktop=org.freedesktop.host.portal.Registry.*@/org/freedesktop/portal/desktop",
+    "--call=org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.*@/org/freedesktop/portal/desktop",
+    "--call=org.freedesktop.portal.Desktop=org.freedesktop.DBus.Introspectable.*@/org/freedesktop/portal/desktop",
+    "--call=org.freedesktop.portal.Desktop=org.freedesktop.portal.Request.*@/org/freedesktop/portal/desktop/*",
+    "--call=org.freedesktop.portal.Desktop=org.freedesktop.portal.Session.*@/org/freedesktop/portal/desktop/*",
+    "--broadcast=org.freedesktop.portal.Desktop=*@/org/freedesktop/portal/*",
+]
+# An icon in the tray
+tray-bus = ["--talk=org.kde.StatusNotifierWatcher"]
+app-system-bus = [
+    "--talk=org.freedesktop.UPower",
+    "--talk=org.freedesktop.RealtimeKit1",
+    "--broadcast=org.freedesktop.login1=org.freedesktop.login1.Manager.PrepareForSleep@/org/freedesktop/login1",
+]
+
+# Variables that pass from the caller, each with the values it may have. Names and values are regular expressions that
+# have to match all of it. Not everything a desktop sets is harmless: Qt, for example, can be told to show its windows
+# over the network ("vnc")
+[env.desktop]
+WAYLAND_DISPLAY = 'wayland-\d+'
+LANG = '.*'
+LANGUAGE = '.*'
+'LC_[A-Z]+' = '.*'
+TZ = '.*'
+'XDG_SESSION_(ID|TYPE|CLASS|DESKTOP)' = '.*'
+XDG_SEAT = '.*'
+XDG_VTNR = '.*'
+XDG_CURRENT_DESKTOP = '[\w:-]+'
+XDG_ACTIVATION_TOKEN = '.*'
+DESKTOP_STARTUP_ID = '.*'
+GTK_THEME = '[\w:.-]+'
+GTK_ICON_THEME = '[\w.-]+'
+XCURSOR_THEME = '[\w.-]+'
+XCURSOR_SIZE = '\d+'
+QT_QPA_PLATFORM = 'wayland|xcb|wayland;xcb'
+QT_QPA_PLATFORMTHEME = 'qt[56]ct'
+
+# X11 programs can read each other's input: only for the editor, which needs it for its terminal's programs
+[env.x11]
+DISPLAY = ':\d+(\.\d+)?'
+XAUTHORITY = '.*'
+
+# For the editor's terminals and tools. Nothing that loads code into the editor itself
+[env.editor]
+PATH = '.*'
+EDITOR = '.*'
+VISUAL = '.*'
+TERMINAL = '.*'
+GPG_TTY = '.*'
+'(CARGO|RUSTUP|GOPATH|JAVA_HOME)' = '.*'
+
+# What every program gets, unless its table says otherwise
+[defaults]
+pass-env = ["desktop"]
+
+[defaults.set-env]
+HOME = "{home}"
+USER = "{user}"
+LOGNAME = "{user}"
+SHELL = "/bin/bash"
+PATH = "/usr/local/bin:/usr/bin"
+XDG_RUNTIME_DIR = "{runtime}"
+DBUS_SESSION_BUS_ADDRESS = "unix:path={runtime}/bus"
+XDG_CONFIG_HOME = "{home}/.config"
+XDG_CACHE_HOME = "{home}/.cache"
+XDG_DATA_HOME = "{home}/.local/share"
+XDG_STATE_HOME = "{home}/.local/state"
+XDG_DATA_DIRS = "/usr/local/share:/usr/share"
+BROWSER = "/usr/local/bin/firefox"
+
+[program.firefox]
+start = ["/usr/lib/firefox/firefox"]
+args = ["@page", '--?(new-window|new-tab|private-window)', '-P', '--ProfileManager']
+# With session-bus it gets a D-Bus of its own, and a Wayland socket marked as sandboxed (security-context-v1)
+session-bus = ["--own=org.mozilla.firefox.*", "--own=org.mpris.MediaPlayer2.firefox.*", "@app-bus"]
+system-bus = ["@app-system-bus"]
+
+[program.firefox.set-env]
+# Its own relay to the compositor would want the real Wayland socket
+MOZ_DISABLE_WAYLAND_PROXY = "1"
+# Links and files for other programs go to the portal, which starts them outside of this program's profile: GIO asks it
+# when it knows no program itself (the profile hides the desktop entries), and xdg-open in {lib}/bin always does
+GIO_USE_PORTALS = "1"
+PATH = "{lib}/bin:/usr/bin"
+
+[program.chromium]
+start = ["/usr/lib/chromium/chromium"]
+args = ["@page", "--incognito", "--new-window", '--app=https?://.*', '--profile-directory=[A-Za-z0-9 ]+']
+# The key of its cookies is in the secret store
+session-bus = ["--own=org.mpris.MediaPlayer2.chromium.*", "--talk=org.freedesktop.secrets", "@app-bus"]
+system-bus = ["@app-system-bus"]
+# Without the key it discards the cookies it can't decrypt, so it waits until the secret store is unlocked
+needs-unlocked-secrets = true
+
+[program.chromium.set-env]
+CHROME_DESKTOP = "chromium.desktop"
+CHROME_WRAPPER = "/usr/local/bin/chromium"
+PATH = "{lib}/bin:/usr/bin"
+
+# The password manager, which is also the secret store (org.freedesktop.secrets) of the session
+[program.keepassxc]
+start = ["/usr/bin/keepassxc"]
+args = ["@page", "--lock", "--minimized"]
+session-bus = ["--own=org.freedesktop.secrets", "--own=org.keepassxc.KeePassXC.*", "@tray-bus", "@app-bus"]
+# Locks with the screen and before sleep
+system-bus = [
+    "--call=org.freedesktop.login1=org.freedesktop.login1.Manager.GetSession*@/org/freedesktop/login1",
+    "--broadcast=org.freedesktop.login1=*@/org/freedesktop/login1/*",
+    "--broadcast=org.freedesktop.login1=*@/org/freedesktop/login1",
+]
+
+[program.keepassxc.set-env]
+# It adds its SSH keys to this agent, not to whichever one the caller names
+SSH_AUTH_SOCK = "{runtime}/ssh-agent.socket"
+GIO_USE_PORTALS = "1"
+PATH = "{lib}/bin:/usr/bin"
+
+# An editor works on everything, so its profile only keeps the other programs' data from it. No session-bus: it uses
+# the real ones. Not "code tunnel" or "code serve-web", and not --install-extension, --extensions-dir,
+# --extensionDevelopmentPath or --inspect: those run other code inside it
+[program.code]
+aliases = ["code-oss"]
+start = ["{electron}", "/usr/lib/code/out/cli.js", "/usr/lib/code/code.mjs"]
+args = ["-", '(?!(chat|tunnel|serve-web|agents?|ext)$)[^-].*', '-[nrgdmawvhs]',
+        '--(new-window|reuse-window|goto|diff|merge|add|wait|open-url|folder-uri|file-uri)',
+        '--(version|help|status|verbose|list-extensions|show-versions|disable-extensions|disable-gpu)']
+pass-env = ["desktop", "x11", "editor"]
+# What starts when the launcher doesn't start it. By default /usr/bin/<the name it was called by>
+plain = "/usr/bin/code"
+
+[program.code.set-env]
+ELECTRON_RUN_AS_NODE = "1"
+SSH_AUTH_SOCK = "{runtime}/ssh-agent.socket"
