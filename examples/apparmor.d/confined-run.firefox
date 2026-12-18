@@ -1,0 +1,99 @@
+# Firefox, as confined-run starts it: the profile confined-run has the only rule that leads here
+# (/usr/lib/firefox/firefox px -> confined-run.firefox). No attachment path, so the same binary started from the
+# session stays in user-session, without its data. The name keeps it apart from a firefox profile of the distribution.
+#
+# What a browser needs, and of home only its own folders and Downloads. Its D-Bus and Wayland sockets are the ones the
+# launcher made for it (session-bus in /etc/confined-run/programs.toml): not the real buses, not the real compositor,
+# not X11. Everything it starts keeps these limits; links and files for other programs go to the desktop portal.
+#
+# Not loaded by the package: copy it to /etc/apparmor.d and adapt it. What it was refused:
+#   journalctl -k -g 'apparmor="DENIED"'
+# Parse without loading:
+#   apparmor_parser -Q -K /etc/apparmor.d/confined-run.firefox
+
+abi <abi/4.0>,
+include <tunables/global>
+include <tunables/confined-run>
+
+profile confined-run.firefox flags=(attach_disconnected, mediate_deleted) {
+  # A core dump would be a copy of its memory, readable by the user
+  set rlimit core <= 0,
+
+  # Its own sandbox
+  capability sys_admin sys_chroot sys_ptrace setuid setgid setpcap,
+  userns,
+  signal peer=@{profile_name},
+  signal receive,
+  ptrace (trace, read) peer=@{profile_name},
+  ptrace (readby, tracedby),
+
+  network inet,
+  network inet6,
+  network netlink,
+  network unix,
+  unix,
+  # Not the X server, where programs can read each other's input, and no D-Bus but its filter
+  audit deny unix (connect, send, receive) peer=(addr="@/tmp/.X11-unix/*"),
+  audit deny unix (connect, send, receive) peer=(addr="@*dbus*"),
+  # Nor the bus of the screen readers, where a program can read other programs' windows and press their buttons
+  audit deny /run/user/*/at-spi{,2-*}/{,**} rwlk,
+
+  # The system
+  / r,
+  /{usr,etc,opt}/{,**} r,
+  /usr/** mix,
+  /opt/** m,
+  /{proc,sys}/{,**} r,
+  owner /proc/@{pid}/{uid_map,gid_map,setgroups,oom_score_adj,comm,clear_refs,timerslack_ns} w,
+  owner /proc/@{pid}/task/@{tid}/{comm,timerslack_ns} w,
+  /var/ r,
+  /var/cache/fontconfig/{,**} r,
+  /var/lib/dbus/machine-id r,
+  /run/udev/data/** r,
+  /run/systemd/{userdb,resolve}/{,**} rw,
+  /{run/,}systemd/journal/{stdout,socket} rw,
+
+  # Graphics, sound, camera, security keys
+  /dev/ r,
+  /dev/{null,zero,full,tty,ptmx,udmabuf} rw,
+  /dev/{random,urandom} r,
+  /dev/pts/{,**} rw,
+  /dev/dri/{,**} rw,
+  /dev/snd/{,**} rw,
+  /dev/video* rw,
+  /dev/media* rw,
+  /dev/hidraw* rw,
+  /dev/shm/ r,
+  owner /dev/shm/{.,}{org.mozilla,wayland.mozilla,pulse-shm,memfd}* rwkm,
+  /run/user/*/ r,
+  /run/user/*/pulse/{,**} rwk,
+  /run/user/*/pipewire-[0-9]{,.lock} rwk,
+  /run/user/*/dconf/{,user} rwk,
+  # The sockets that the launcher made for this start: D-Bus, the system bus, Wayland
+  /run/user/*/confined-run/firefox-*/* rw,
+
+  /tmp/ r,
+  owner /tmp/{.,}{mozilla,Mozilla,firefox,Temp-,tmp,remote-settings}*{,/**} rwk,
+
+  # Themes, fonts and settings
+  @{HOME}/ r,
+  @{HOME}/.config/{gtk-3.0,gtk-4.0,fontconfig,dconf}/{,**} r,
+  @{HOME}/.config/{user-dirs.dirs,user-dirs.locale} r,
+  @{HOME}/.local/share/{icons,themes,fonts,mime}/{,**} r,
+  @{HOME}/.{icons,themes,fonts}/{,**} r,
+  @{HOME}/.cache/ r,
+  @{HOME}/.cache/{fontconfig,mesa_shader_cache,mesa_shader_cache_db,thumbnails}/{,**} rwkl,
+  @{HOME}/.config/pulse/cookie rk,
+
+  # Its own data, with its video decryption library
+  @{HOME}/.mozilla/{,**} rwlkm,
+  @{HOME}/.cache/mozilla/{,**} rwlk,
+  # The only folder to save to and upload from
+  @{HOME}/Downloads/{,**} rwkl,
+
+  # It would start other programs itself, in this profile. Without their list it asks the portal
+  deny /{usr,var,home}/{,**/}share/applications/{,**} r,
+  deny @{HOME}/.config/mimeapps.list r,
+  # It tries, but doesn't need it
+  deny /var/cache/fontconfig/ w,
+}

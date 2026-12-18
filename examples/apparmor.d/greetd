@@ -1,0 +1,40 @@
+# greetd, which starts the greeter and the session as the user. It gets this profile from its systemd unit
+# (AppArmorProfile=greetd, see examples/systemd). Everything it starts runs in user-session, apart from the shell that
+# runs the session's command, which hands confined-run's server to its profile. So the server gets its profile before
+# anything of the session runs. See confined-run(1).
+#
+# Not loaded by the package: copy it to /etc/apparmor.d and adapt it. Parse without loading:
+#   apparmor_parser -Q -K /etc/apparmor.d/greetd
+
+abi <abi/4.0>,
+include <tunables/global>
+include <tunables/confined-run>
+
+profile greetd flags=(attach_disconnected, mediate_deleted) {
+  # Everything except starting programs, which the rules below decide, and changing its profile
+  capability,
+  network,
+  mount,
+  remount,
+  umount,
+  pivot_root,
+  userns,
+  ptrace,
+  signal,
+  dbus,
+  unix,
+  mqueue,
+  io_uring,
+  /{,**} rwlkm,
+  link /{,**} -> /{,**},
+
+  # The greeter and the session. "px": the session gets the environment that PAM and greetd give it
+  /{,**} px -> user-session,
+  # greetd's own workers, the shell that runs the greeter's and the session's commands, and a logger in front of them
+  /usr/bin/{greetd,bash,sh,dash,systemd-cat} ix,
+  # The launcher. "Px": it takes nothing from the environment
+  /usr/lib/confined-run/server Px -> confined-run,
+
+  # Nothing that greetd runs needs the programs' data
+  audit deny @{confined_run_firefox}/{,**} rwlkm,
+}

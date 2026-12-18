@@ -1,0 +1,16 @@
+# The private data of the programs that confined-run starts, for the profiles user-session, greetd, confined-run and
+# those of the programs.
+#
+# These rules go by path. Keep the list in step with /etc/confined-run/programs.toml: data that isn't listed here can be
+# read by every program of the session.
+
+# Home, also where a namespace of the session puts it under another root (/newroot/home/<user>, /oldroot/home/<user>).
+# Change it if the homes aren't in /home
+@{confined_run_home} = /{,**/}home/*
+
+# One variable for each program, with all of its folders
+@{confined_run_firefox} = @{confined_run_home}/.mozilla @{confined_run_home}/.cache/mozilla
+
+# The folders above those, apart from home itself. Nothing may rename them or mount them elsewhere: the data below would
+# then have a path that the rules don't name
+@{confined_run_parents} = @{confined_run_home}/.cache

@@ -1,0 +1,70 @@
+# confined-run's launcher, /usr/lib/confined-run/server. The display manager starts it in this profile (see greetd)
+# before anything of the session runs. It is the only profile with rules that lead into the profiles of the programs
+# with private data, and it makes no namespaces, so its paths are the real ones. See confined-run(1).
+#
+# Not loaded by the package: copy it to /etc/apparmor.d and adapt it. Parse without loading:
+#   apparmor_parser -Q -K /etc/apparmor.d/confined-run
+
+abi <abi/4.0>,
+include <tunables/global>
+include <tunables/confined-run>
+
+profile confined-run flags=(attach_disconnected, mediate_deleted) {
+  # Everything except starting programs, which the rules below decide, and changing its profile
+  capability,
+  network,
+  mount,
+  remount,
+  umount,
+  pivot_root,
+  userns,
+  ptrace,
+  signal,
+  dbus,
+  unix,
+  mqueue,
+  io_uring,
+  /{,**} rwlkm,
+  link /{,**} -> /{,**},
+
+  # No libraries or plugins from where the user's programs can write
+  deny @{HOME}/** m,
+  deny /{tmp,var/tmp,dev/shm,run/user}/** m,
+  # A core dump would be a copy of its memory, readable by the user
+  set rlimit core <= 0,
+
+  /usr/bin/python3* ix,
+  # The session: server --session runs it with bash
+  /usr/bin/bash Px -> user-session,
+  # The D-Bus filter of the programs with session-bus in the config
+  /usr/bin/xdg-dbus-proxy Px -> confined-run-bus-filter,
+
+  # One rule for each program of /etc/confined-run/programs.toml: the first word of its "start". "px", not "Px": the
+  # server has already cleaned the environment, and with "Px" GLib would ignore the address of the D-Bus filter
+  /usr/lib/firefox/firefox px -> confined-run.firefox,
+
+  # The launcher itself never reads the programs' data
+  audit deny @{confined_run_firefox}/{,**} rwlkm,
+}
+
+# xdg-dbus-proxy, between a program and the real D-Bus. The programs reach this one, not the real buses
+profile confined-run-bus-filter flags=(attach_disconnected, mediate_deleted) {
+  set rlimit core <= 0,
+
+  network unix,
+  unix,
+  signal receive,
+  ptrace (readby, tracedby),
+  /{usr,etc,proc}/{,**} r,
+  /usr/** m,
+  /dev/{null,urandom} rw,
+  /run/user/*/bus rw,
+  /run/dbus/system_bus_socket rw,
+  /{run/,}systemd/journal/{stdout,socket} rw,
+  /run/user/*/confined-run/** rw,
+  # The portal's connection to PipeWire, for the camera or the screen, passes through here
+  /run/user/*/pipewire-[0-9] rw,
+  # A file that the program asks the portal to open passes through here as an open file
+  @{HOME}/Downloads/{,**} r,
+  owner /tmp/{,**} r,
+}

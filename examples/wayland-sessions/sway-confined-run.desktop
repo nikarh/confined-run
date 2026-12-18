@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=Sway (confined-run)
+Comment=Sway, with confined-run's launcher started first
+# The greeter hands this line to greetd, whose shell runs it while still in greetd's profile: that hands the server to
+# the profile confined-run. The server loads /etc/profile, starts the rest of the line as the session, in the profile
+# user-session, and serves the confined-run client until the session ends. Whatever goes wrong with the launcher, the
+# session starts.
+#
+# To have the messages of both in the journal:
+#   Exec=/usr/bin/systemd-cat --identifier=confined-run /usr/lib/confined-run/server --session /usr/bin/systemd-cat --identifier=sway /usr/bin/sway
+Exec=/usr/lib/confined-run/server --session /usr/bin/sway
+Type=Application
+DesktopNames=sway

@@ -1,0 +1,69 @@
+# The desktop session: everything started by the session's command (see the example session file) and by the user's
+# systemd (AppArmorProfile=user-session, see examples/systemd) runs in this profile, and every program inherits it. It
+# allows everything except the private data of the programs that confined-run starts, and the launcher.
+#
+# No rule here leads to the programs' profiles: a profile attaches by path, and any program can make a mount namespace
+# of its own (unshare, bwrap, a container), in which a path leads to a file of its own. The links that confined-run
+# installs ask the launcher instead. See confined-run(1).
+#
+# Not loaded by the package: copy it to /etc/apparmor.d and adapt it. Parse without loading:
+#   apparmor_parser -Q -K /etc/apparmor.d/user-session
+
+abi <abi/4.0>,
+include <tunables/global>
+include <tunables/confined-run>
+
+profile user-session flags=(attach_disconnected, mediate_deleted) {
+  # Everything except changing its profile
+  capability,
+  network,
+  mount,
+  remount,
+  umount,
+  pivot_root,
+  userns,
+  ptrace,
+  signal,
+  dbus,
+  unix,
+  mqueue,
+  io_uring,
+  /{,**} rwlkm,
+  link /{,**} -> /{,**},
+
+  # Programs stay in this profile, also after sudo
+  /{,**} ix,
+
+  # The programs' data, also through a hard link
+  audit deny @{confined_run_firefox}/{,**} rwlkm,
+  audit deny link /{,**} -> @{confined_run_firefox}/{,**},
+
+  # These rules go by path, so nothing may give the data another path: by mounting it, a folder above it or home
+  # somewhere else, or by renaming a folder above it
+  audit deny mount @{confined_run_firefox}/{,**},
+  audit deny mount @{confined_run_parents}/,
+  audit deny mount @{confined_run_home}/,
+  audit deny mount /{,**/}home/,
+  audit deny pivot_root @{confined_run_home}/,
+  audit deny @{confined_run_parents}/ w,
+  audit deny /{,newroot/}home/*/ w,
+  # Sandboxes such as Flatpak's mount home, or a folder above the data, under its own name. Rule priorities need
+  # AppArmor 4.1 or later
+  priority=1 mount @{confined_run_home}/ -> /{,newroot/}home/*/,
+  priority=1 mount @{confined_run_home}/.cache/ -> /{,newroot/}home/*/.cache/,
+  # The new mount calls (open_tree, move_mount) don't say what they mount. With this, mount(8) needs
+  # LIBMOUNT_FORCE_MOUNT2=always in /etc/environment, and container runtimes that put a container together with those
+  # calls (crun) don't work; runc does
+  audit deny mount detached,
+  # An empty source counts as detached too. Podman's network (pasta) mounts an empty /tmp that way, and the resolv.conf
+  # of its bridge networks. Only a new tmpfs matches these
+  priority=1 mount fstype=tmpfs options=(ro, nosuid, nodev, noexec) detached -> /tmp/,
+  priority=1 mount fstype=tmpfs options=(rw, nosuid, nodev, noexec) detached -> /run/user/*/containers/networks/rootless-netns/run/systemd/resolve/,
+
+  # Not into the memory of the launcher or of the programs it starts
+  audit deny ptrace trace peer=confined-run{,.*},
+  # The launcher: nothing may stop it, and nobody else may take its address. Its programs get the signals to stop
+  # through it
+  audit deny signal send peer=confined-run,
+  audit deny unix (bind) addr="@confined-run/**",
+}
