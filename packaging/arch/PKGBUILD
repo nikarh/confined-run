@@ -1,0 +1,27 @@
+# The Arch Linux package, built by scripts/package.sh (in Publish and in CI) from the source archive of the commit,
+# which it puts next to this file with its version and checksum.
+
+pkgname=confined-run
+pkgver=0.0.0
+pkgrel=1
+pkgdesc="Starts programs in their own AppArmor profile, through a launcher outside of the desktop session"
+arch=(any)
+url="https://github.com/nikarh/confined-run"
+license=('MIT OR Apache-2.0')
+depends=(python python-gobject xdg-dbus-proxy)
+makedepends=(make scdoc)
+optdepends=('apparmor: the profiles that confined-run is for (see /usr/share/doc/confined-run/examples)')
+source=(confined-run.tar.gz)
+sha256sums=(SKIP)
+
+build() {
+  make -C confined-run PREFIX=/usr
+}
+
+check() {
+  make -C confined-run check
+}
+
+package() {
+  make -C confined-run PREFIX=/usr DESTDIR="$pkgdir" install
+}
