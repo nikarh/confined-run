@@ -1,0 +1,3 @@
+# Not in the source archive (git archive): what only the repository's CI and releases need
+/.github export-ignore
+/.gitattributes export-ignore

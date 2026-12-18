@@ -1,0 +1,117 @@
+name: Publish
+
+# Makes the source archive of a release, confined-run.tar.gz (everything under confined-run/), checks that it builds,
+# tests and installs, and signs and uploads it with SHA256SUMS. Runs when a release is published, and for the `latest`
+# pre-release when the Latest workflow calls it (then VERSION in the archive has the version suffix of the build). The
+# archive gets a signed GitHub attestation of its provenance. Run by hand, it publishes a release's tag again.
+on:
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      version-suffix:
+        description: Appended to the version in VERSION, e.g. -dev.205+abc1234 (commits up to it, and the commit)
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to (re)publish, e.g. v0.2.0
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.event.release.tag_name }}
+
+jobs:
+  build:
+    name: Build the source archive
+    # Only releases are built when published: the Latest workflow creates the `latest` pre-release once and publishes
+    # it itself.
+    if: >-
+      github.repository_owner == 'nikarh'
+      && (github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # A signed attestation (Sigstore, through GitHub's OIDC token) of the archive's provenance.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+      - name: Check the tag matches the version
+        if: startsWith(env.TAG, 'v')
+        run: test "$TAG" = "v$(cat VERSION)"
+      - name: Make the archive
+        env:
+          SUFFIX: ${{ inputs.version-suffix }}
+        run: scripts/source-archive.sh out HEAD "$SUFFIX"
+      - name: Build, test and install what is in it
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q && sudo apt-get install -qy scdoc
+          mkdir -p "$RUNNER_TEMP/src" && tar -C "$RUNNER_TEMP/src" -xzf out/confined-run.tar.gz
+          cd "$RUNNER_TEMP/src/confined-run"
+          make all
+          make check
+          make install DESTDIR="$RUNNER_TEMP/root"
+          "$RUNNER_TEMP/root/usr/bin/confined-run" --version
+          test "$("$RUNNER_TEMP/root/usr/bin/confined-run" --version)" = "confined-run $(cat VERSION)"
+      - name: Attest the provenance of the archive
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: out/confined-run.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: out/*
+          if-no-files-found: error
+          retention-days: 3
+
+  upload:
+    name: Sign and upload
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: release
+      - name: Import the signing key
+        uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd # v7.0.0
+        with:
+          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.GPG_PASSPHRASE }}
+      - name: Checksums and signature
+        working-directory: release
+        run: |
+          sha256sum -- * > SHA256SUMS
+          gpg --batch --yes --armor --detach-sign --output SHA256SUMS.asc SHA256SUMS
+          cat SHA256SUMS
+      - name: Generate GitHub token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: generate-token
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" release/* --clobber
+          # Files a newer build no longer has (on `latest`, which is uploaded to again and again).
+          gh release view "$TAG" --json assets --jq '.assets[].name' | while IFS= read -r name; do
+            [[ -e release/$name ]] || gh release delete-asset "$TAG" "$name" --yes
+          done
