@@ -43,7 +43,7 @@ class SessionWithoutTheLauncher(unittest.TestCase):
 
     def test_session_starts(self):
         result = subprocess.run(
-            [sys.executable, "-I", str(SRC / "server"), "--session", "/bin/sh", "-c",
+            [sys.executable, "-I", "-B", str(SRC / "server"), "--session", "/bin/sh", "-c",
              'echo "$0 $1"; grep SigIgn /proc/self/status', "one", "two"],
             capture_output=True, text=True, timeout=30, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -55,7 +55,7 @@ class SessionWithoutTheLauncher(unittest.TestCase):
         self.assertFalse(ignored & (1 << (signal.SIGXFSZ - 1)))
 
     def test_exit_status_is_the_session_s(self):
-        result = subprocess.run([sys.executable, "-I", str(SRC / "server"), "--session", "/bin/sh", "-c", "exit 5"],
+        result = subprocess.run([sys.executable, "-I", "-B", str(SRC / "server"), "--session", "/bin/sh", "-c", "exit 5"],
                                 capture_output=True, timeout=30, check=False)
         self.assertEqual(result.returncode, 5)
 
