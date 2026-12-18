@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: build, lint, tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Arch Linux: AppArmor 5.0's parser (the example profiles use its ABI), scdoc and a current Python
+    container: docker.io/library/archlinux:base-devel
+    steps:
+      - name: Install the tools
+        run: |
+          sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
+          pacman -Syu --noconfirm --needed git python apparmor scdoc ruff shellcheck
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The man pages, the programs and the examples with the version and the paths
+      - run: make all
+      - run: make lint
+      - run: make check
+      # Parses the example profiles, without loading them
+      - run: make check-profiles
+      - run: shellcheck scripts/*.sh tests/vm/run.sh tests/vm/container.sh
+      # Every action pinned to a commit and allowed (.github/allowed-actions.txt)
+      - run: scripts/check-actions.sh
+      - name: Install into a folder
+        run: |
+          make install DESTDIR="$RUNNER_TEMP/root"
+          "$RUNNER_TEMP/root/usr/bin/confined-run" --version
+          "$RUNNER_TEMP/root/usr/lib/confined-run/server" --check examples/programs.toml
+
+  python311:
+    name: tests on Python 3.11
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The oldest Python the programs support (tomllib)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - run: make check PYTHON=python
+
+  vm:
+    # Not a required check: it takes longer, and depends on KVM and Arch Linux's mirrors
+    name: integration (VM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Let the runner's user use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - run: tests/vm/run.sh
