@@ -114,7 +114,7 @@ release signing key, which signs the packages and the repository:
 
 ```sh
 curl -fL https://raw.githubusercontent.com/nikarh/confined-run/main/docs/signing-key.asc | sudo pacman-key --add -
-sudo pacman-key --lsign-key <FINGERPRINT>
+sudo pacman-key --lsign-key EC129CD6B65C736865D6F16BE3D462A9706E1AAB
 ```
 
 Add it to `/etc/pacman.conf`, then install:
@@ -308,8 +308,8 @@ Programs and what they may get: /etc/confined-run/programs.toml. See confined-ru
 ## Verify downloads
 
 Each release has `confined-run.tar.gz` (the source, which `make install` builds), `confined-run.pkg.tar.zst` (the Arch
-Linux package, built from it), `SHA256SUMS` and its GPG signature `SHA256SUMS.asc`, signed by "confined-run
-releases" (`<FINGERPRINT>`, ed25519). The public key is [`docs/signing-key.asc`](docs/signing-key.asc).
+Linux package, built from it), `SHA256SUMS` and its GPG signature `SHA256SUMS.asc`, signed by "confined-run releases"
+(`EC129CD6B65C736865D6F16BE3D462A9706E1AAB`, ed25519). The public key is [`docs/signing-key.asc`](docs/signing-key.asc).
 
 ```sh
 base=https://github.com/nikarh/confined-run/releases/latest/download

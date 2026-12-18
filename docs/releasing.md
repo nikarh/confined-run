@@ -74,14 +74,14 @@ gh secret set APP_PRIVATE_KEY --env release --repo nikarh/confined-run < release
 
 ### GPG signing key
 
-"confined-run releases" (`<FINGERPRINT>`, ed25519, until `<EXPIRY>`) is in the maintainer's GPG keyring, its
-passphrase in the desktop keyring (`secret-tool lookup service confined-run-release-gpg`). The public key is
-[`signing-key.asc`](signing-key.asc). To set the secrets again:
+"confined-run releases" (`EC129CD6B65C736865D6F16BE3D462A9706E1AAB`, ed25519, until `2029-12-17`) is in the maintainer's
+GPG keyring, its passphrase in the desktop keyring (`secret-tool lookup service confined-run-release-gpg`). The public
+key is [`signing-key.asc`](signing-key.asc). To set the secrets again:
 
 ```sh
 secret-tool lookup service confined-run-release-gpg | gh secret set GPG_PASSPHRASE --env release --repo nikarh/confined-run
 secret-tool lookup service confined-run-release-gpg \
   | gpg --batch --pinentry-mode loopback --passphrase-fd 0 --armor \
-    --export-secret-keys <FINGERPRINT> \
+    --export-secret-keys EC129CD6B65C736865D6F16BE3D462A9706E1AAB \
   | gh secret set GPG_PRIVATE_KEY --env release --repo nikarh/confined-run
 ```
