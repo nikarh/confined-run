@@ -33,16 +33,22 @@ PROFILE = "confined-run"
 FORWARDED = frozenset({signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT})
 # The session gets a login shell's environment, as a display manager would give it
 SESSION = ["/usr/bin/bash", "-c", '. /etc/profile; exec "$@"', "bash"]
+# The client. A plain program that leads to it would start the client again, see --check
+CLIENT = "/usr/bin/confined-run"
 XDG_DBUS_PROXY = "/usr/bin/xdg-dbus-proxy"
 SYSTEM_BUS = "/run/dbus/system_bus_socket"
 
 USAGE = f"""\
 Usage: server --session <command> [<argument>...]
+       server --check [<file>]
        server --help | --version
 
-Runs <command> as the desktop session, and serves the requests of the confined-run client until the session ends.
-The server has to run in the AppArmor profile {PROFILE}. When it doesn't, or another server already listens for this
-user, the session starts without it, and the client starts the plain programs.
+--session runs <command> as the desktop session, and serves the requests of the confined-run client until the
+session ends. The server has to run in the AppArmor profile {PROFILE}. When it doesn't, or another server already
+listens for this user, the session starts without it, and the client starts the plain programs.
+
+--check checks a config, by default {CONFIG}, without starting anything: exit status 0 if it is
+valid, 1 with the errors on standard error if not.
 
 Programs and what they may get: {CONFIG}. See confined-run(1) and confined-run.toml(5).
 """
@@ -209,6 +215,190 @@ def command_and_environment(config, program, args, caller_env, user):
     env |= {k: variables.expand(v) for k, v in program.get("set-env", {}).items()}
     command = [variables.expand(word) for word in program["start"]]
     return command + args, env, variables
+
+
+# server --check
+
+TOP_LEVEL = {"program", "lists", "env", "defaults", "vars"}
+DEFAULTS_KEYS = {"pass-env": list, "set-env": dict}
+VARIABLE = re.compile(r"\{([a-z_]+)\}")
+
+
+def check_config(config, user, client=None):
+    """Everything the server would refuse a start for, or fail on, in any program of the config. Returns the errors and
+    the warnings, as lists of messages. Reads the files of [vars], but starts nothing."""
+    client = client or CLIENT
+    errors, warnings = [], []
+
+    def regex(where, pattern, flags=0):
+        try:
+            re.compile(pattern, flags)
+        except re.error as error:
+            errors.append(f"{where}: {pattern!r} is not a regular expression: {error}")
+
+    def strings(where, value, kind):
+        if not isinstance(value, kind):
+            errors.append(f"{where} must be a {kind.__name__}")
+            return False
+        items = value.values() if kind is dict else value
+        if not all(isinstance(item, str) for item in items):
+            errors.append(f"{where} may only have strings")
+            return False
+        return True
+
+    for key in config:
+        if key not in TOP_LEVEL:
+            errors.append(f"unknown key {key}: the server ignores it")
+
+    lists = config.get("lists", {})
+    if not isinstance(lists, dict):
+        errors.append("lists must be a table")
+        lists = {}
+    for name, values in lists.items():
+        if strings(f"[lists] {name}", values, list) and any(v.startswith("@") for v in values):
+            warnings.append(f"[lists] {name}: lists don't contain other lists, an @ entry is taken as it is")
+
+    groups = config.get("env", {})
+    if not isinstance(groups, dict):
+        errors.append("env must be a table")
+        groups = {}
+    for group, entries in groups.items():
+        if strings(f"[env.{group}]", entries, dict):
+            for name, pattern in entries.items():
+                regex(f"[env.{group}]", name)
+                regex(f"[env.{group}] {name}", pattern, re.DOTALL)
+
+    def known_groups(where, names):
+        for group in names:
+            if not isinstance(groups.get(group), dict):
+                errors.append(f"{where}: unknown variable group {group}: there is no [env.{group}]")
+
+    def known_lists(where, values):
+        for value in values:
+            if value.startswith("@") and not isinstance(lists.get(value[1:]), list):
+                errors.append(f"{where}: unknown list {value}: there is no {value[1:]} in [lists]")
+        return [item for value in values for item in
+                (lists.get(value[1:], []) if value.startswith("@") else [value])
+                if isinstance(item, str)]
+
+    variables_config = config.get("vars", {})
+    if not isinstance(variables_config, dict):
+        errors.append("vars must be a table")
+        variables_config = {}
+    variables = Variables({"vars": variables_config}, user)
+    for name, spec in variables_config.items():
+        where = f"[vars.{name}]"
+        if not re.fullmatch("[a-z_]+", name):
+            errors.append(f"{where}: a variable's name has only lowercase letters and _")
+        if name in variables:
+            errors.append(f"{where}: {{{name}}} is built in")
+        if not isinstance(spec, dict) or set(spec) != {"file", "match", "value"} \
+                or not all(isinstance(v, str) for v in spec.values()):
+            errors.append(f"{where} needs file, match and value, all strings, and nothing else")
+            continue
+        regex(where, spec["match"], re.MULTILINE)
+
+    def expand(where, value):
+        """The value with its variables, or None when one can't be read here."""
+        for name in VARIABLE.findall(value):
+            if name not in variables and name not in variables_config:
+                errors.append(f"{where}: unknown variable {{{name}}}")
+                return None
+        try:
+            return variables.expand(value)
+        except (OSError, Refused, ConfigError, re.error, IndexError) as error:
+            reason = error.strerror if isinstance(error, OSError) else str(error)
+            warnings.append(f"{where}: {value!r} can't be expanded here ({reason}): a start that uses it is refused")
+            return None
+
+    defaults = config.get("defaults", {})
+    if not isinstance(defaults, dict):
+        errors.append("defaults must be a table")
+        defaults = {}
+    for name, value in defaults.items():
+        if name not in DEFAULTS_KEYS:
+            errors.append(f"[defaults]: unknown key {name}")
+        elif strings(f"[defaults] {name}", value, DEFAULTS_KEYS[name]):
+            if name == "pass-env":
+                known_groups("[defaults] pass-env", value)
+            else:
+                for variable, text in value.items():
+                    expand(f"[defaults.set-env] {variable}", text)
+
+    programs = config.get("program", {})
+    if not isinstance(programs, dict):
+        errors.append("program must be a table")
+        programs = {}
+    if not programs:
+        warnings.append("no [program.*]: every start is refused")
+    seen = {}
+    for key, program in programs.items():
+        where = f"[program.{key}]"
+        try:
+            check_program(key, program)
+        except ConfigError as error:
+            errors.append(str(error))
+            continue
+        for name in [key, *program.get("aliases", [])]:
+            if not name or "/" in name or name in (".", ".."):
+                errors.append(f"{where}: {name!r} can't be the name of a link")
+            elif name in seen:
+                warnings.append(f"{where}: {name} is already the name of [program.{seen[name]}], which wins")
+            else:
+                seen[name] = key
+
+        start = [expand(f"{where} start", word) for word in program["start"]]
+        if start[0] is not None and not os.path.isabs(start[0]):
+            errors.append(f"{where}: start has to begin with an absolute path, not {start[0]!r}")
+        for name, value in program.get("set-env", {}).items():
+            expand(f"{where} set-env {name}", value)
+        for pattern in known_lists(f"{where} args", program.get("args", [])):
+            regex(f"{where} args", pattern, re.DOTALL)
+        known_groups(f"{where} pass-env", program.get("pass-env", []))
+        for field in ("session-bus", "system-bus"):
+            for rule in known_lists(f"{where} {field}", program.get(field, [])):
+                expand(f"{where} {field}", rule)
+        if "session-bus" not in program:
+            for field in ("system-bus", "security-context", "needs-unlocked-secrets"):
+                if field in program:
+                    warnings.append(f"{where}: {field} does nothing without session-bus")
+
+        for name in [key, *program.get("aliases", [])]:
+            plain = program.get("plain", f"/usr/bin/{name}")
+            if not os.path.isabs(plain):
+                errors.append(f"{where}: plain has to be an absolute path, not {plain!r}")
+                break
+            try:
+                if os.path.samefile(plain, client):
+                    errors.append(f"{where}: the plain program of {name}, {plain}, is {client} itself; "
+                                  f"set plain to the real program")
+            except OSError:
+                pass
+            if "plain" in program:
+                break
+    return errors, warnings
+
+
+def check(path):
+    """server --check: prints what's wrong with the config, and returns the exit status."""
+    path = path or CONFIG
+    try:
+        config = load_config(path)
+    except OSError as error:
+        print(f"confined-run: {path}: {error.strerror}", file=sys.stderr)
+        return 1
+    except ConfigError as error:
+        print(f"confined-run: {error}", file=sys.stderr)
+        return 1
+    errors, warnings = check_config(config, User.current())
+    for message in warnings:
+        print(f"confined-run: {path}: warning: {message}", file=sys.stderr)
+    for message in errors:
+        print(f"confined-run: {path}: {message}", file=sys.stderr)
+    if errors:
+        return 1
+    print(f"{path}: {len(config.get('program', {}))} programs, valid")
+    return 0
 
 
 # What a program with a D-Bus of its own gets: the filter, and the compositor's mark for sandboxes
@@ -543,6 +733,8 @@ def main(argv=None):
     if argv == ["--version"]:
         print(f"confined-run {VERSION}")
         return
+    if argv[:1] == ["--check"] and len(argv) <= 2:
+        sys.exit(check(argv[1] if len(argv) == 2 else None))
     if argv[:1] != ["--session"] or len(argv) < 2:
         print(USAGE, end="", file=sys.stderr)
         sys.exit(2)
