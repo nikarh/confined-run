@@ -53,19 +53,39 @@ PROBE = f"{HOME}/probe/reader"  # a program of the session that reports what it 
 TEST_PROGRAMS = """
 [program.firefox-secrets]
 start = ["/usr/lib/firefox/firefox"]
-args = ['/.*']
+arguments = { parser = "gnu", open = ['/.*'] }
 session-bus = ["--talk=org.freedesktop.Notifications"]
 needs-unlocked-secrets = true
 
 [program.firefox-display]
 start = ["/usr/lib/firefox/firefox"]
-args = ['/.*']
+arguments = { parser = "gnu", open = ['/.*'] }
 session-bus = []
 security-context = false
 
 [program.firefox-plain]
 start = ["/usr/lib/firefox/firefox"]
 plain = "/opt/test/real"
+
+# The command line that the launcher writes, for each parser
+[program.firefox-gnu]
+start = ["/usr/lib/firefox/firefox", "--fixed"]
+plain = "/opt/test/real"
+[program.firefox-gnu.arguments]
+parser = "gnu"
+flags = ["-n", "--new-window", "-w"]
+options = { "--profile" = '[\\w .-]+', "-p" = '\\w+', "--diff" = ['/.*', '/.*'] }
+open = ['https?://.*', '/.*', '[^-].*', '-']
+
+[program.firefox-chromium]
+start = ["/usr/lib/firefox/firefox"]
+plain = "/opt/test/real"
+arguments = { parser = "chromium", flags = ["--incognito"], options = { "--app" = 'https?://.*' }, open = ['/.*'] }
+
+[program.firefox-exact]
+start = ["/usr/lib/firefox/firefox"]
+plain = "/opt/test/real"
+arguments = { parser = "exact", flags = ["-startintray"], options = { "--grace" = '\\d+' }, open = ['tg:.*'] }
 """
 
 
@@ -199,10 +219,15 @@ def check_checks():
     root("mkdir -p /tmp/broken")
     broken = {
         "a start without an absolute path": ('[program.x]\nstart = ["x"]\n', "absolute path"),
-        "an argument that isn't a regular expression": ('[program.x]\nstart = ["/x"]\nargs = ["("]\n',
-                                                        "not a regular expression"),
+        "a pattern that isn't a regular expression": (
+            '[program.x]\nstart = ["/x"]\narguments = { parser = "gnu", open = ["("] }\n', "not a regular expression"),
+        "a pattern with lookaround": (
+            '[program.x]\nstart = ["/x"]\narguments = { parser = "gnu", open = ["(?!-).*"] }\n', "lookaround"),
+        "args, which is arguments now": ('[program.x]\nstart = ["/x"]\nargs = ["/.*"]\n',
+                                         "args is now [program.x.arguments], see confined-run.toml(5)"),
         "an old key": ('[program.x]\nstart = ["/x"]\nneeds-keepassxc = true\n', "unknown key needs-keepassxc"),
-        "an unknown list": ('[program.x]\nstart = ["/x"]\nargs = ["@nothing"]\n', "unknown list @nothing"),
+        "an unknown list": ('[program.x]\nstart = ["/x"]\narguments = { parser = "gnu", open = ["@nothing"] }\n',
+                            "unknown list @nothing"),
         "a plain program that is the client": (f'[program.x]\nstart = ["/x"]\nplain = "{LINK}"\n',
                                                "itself"),
         "TOML that doesn't parse": ("[program.x\n", "/tmp/broken/"),
@@ -395,9 +420,10 @@ def start_checks():
           output)
 
     output = in_desktop(f"{LINK} --remote-debugging-port=9222 {SECRET}; echo exit $?")
-    check("(an argument that isn't allowed starts the plain program, without the data)",
-          "PROFILE user-session" in output and "--remote-debugging-port=9222' isn't allowed, so the plain firefox"
-          in output and "GOT" not in output, output)
+    check("(an option that isn't allowed starts the plain program, without the data)",
+          "PROFILE user-session" in output and "the option '--remote-debugging-port' isn't allowed, so the plain "
+          "firefox" in output and "GOT" not in output, output)
+    argument_checks()
 
     root("cp /opt/test/reader /usr/bin/sometool")
     output = in_desktop(f"{CLIENT} sometool {SECRET}")
@@ -466,11 +492,61 @@ def start_checks():
 
     place("reader")
     with open(CONFIG, "a", encoding="utf-8") as f:
-        f.write('\n[program.firefox-new]\nstart = ["/usr/lib/firefox/firefox"]\nargs = ["/.*"]\n')
+        f.write('\n[program.firefox-new]\nstart = ["/usr/lib/firefox/firefox"]\n'
+                'arguments = { parser = "gnu", open = ["/.*"] }\n')
     output = in_desktop(f"{CLIENT} firefox-new {SECRET}")
     check("(a program added to the config starts at once)", "PROFILE confined-run.firefox " in output, output)
     root(f"sed -i '/^\\[program.firefox-new\\]/,$d' {CONFIG}")
     place("real")
+
+
+def argument_checks():
+    """The stand-in at Firefox's path gets the command line that the launcher wrote, not the caller's."""
+    def argv(command):
+        output = in_desktop(command)
+        lines = [line for line in output.splitlines() if line.startswith("ARGV")]
+        return (lines[0] if lines else ""), output
+
+    cases = [
+        # The example's Firefox: mozilla, no separator, the option as the table writes it
+        (f"{LINK} --NEW-WINDOW --p work https://example.org page.html",
+         "ARGV [-new-window] [-P] [work] [https://example.org] [./page.html]"),
+        (f"{LINK} -- https://example.org", "ARGV [https://example.org]"),
+        # gnu: combined flags, values written one way, the separator, ./ for relative paths, - as it is
+        (f"{CLIENT} firefox-gnu -nw --profile 'my work' -pX tunnel /x - https://example.org",
+         "ARGV [--fixed] [-n] [-w] [--profile=my work] [-p] [X] [--] [./tunnel] [/x] [-] [https://example.org]"),
+        (f"{CLIENT} firefox-gnu --diff /a /b -- chat", "ARGV [--fixed] [--diff] [/a] [/b] [--] [./chat]"),
+        (f"{CLIENT} firefox-gnu --new-window", "ARGV [--fixed] [--new-window]"),
+        (f"{CLIENT} firefox-chromium -incognito --app=https://example.org /x",
+         "ARGV [--incognito] [--app=https://example.org] [--] [/x]"),
+        (f"{CLIENT} firefox-exact -startintray --grace 5 tg://resolve",
+         "ARGV [-startintray] [--grace] [5] [--] [tg://resolve]"),
+    ]
+    for command, expected in cases:
+        line, output = argv(command)
+        check(f"(the launcher writes: {command.split(' ', 1)[1]})",
+              line == expected and "PROFILE confined-run.firefox " in output, output)
+
+    refused = [
+        (f"{CLIENT} firefox-gnu --load-extension=/x", "the option '--load-extension' isn't allowed"),
+        (f"{CLIENT} firefox-gnu -nx", "the option '-x' isn't allowed"),
+        (f"{CLIENT} firefox-gnu --profile", "--profile needs a value"),
+        (f"{CLIENT} firefox-gnu --profile=a/b", "the value 'a/b' of --profile isn't allowed"),
+        (f"{CLIENT} firefox-gnu -p -x", "the value '-x' of -p isn't allowed"),
+        (f"{CLIENT} firefox-gnu --diff /a -b", "the value '-b' of --diff isn't allowed"),
+        (f"{CLIENT} firefox-exact --grace -5", "the value '-5' of --grace isn't allowed"),
+        (f"{CLIENT} firefox-gnu --diff /a /b -- -n", "'-n' isn't allowed to open"),
+        (f"{CLIENT} firefox-gnu --new-window=1", "--new-window takes no value"),
+        (f"{CLIENT} firefox-chromium --app https://example.org", "--app needs a value, written as --app=<value>"),
+        (f"{CLIENT} firefox-exact --grace=5", "the option '--grace=5' isn't allowed"),
+        (f"{CLIENT} firefox-exact https://example.org", "'https://example.org' isn't allowed to open"),
+        (f"{LINK} -- -", "'-' isn't allowed to open"),
+    ]
+    for command, message in refused:
+        output = in_desktop(command)
+        plain = "REAL PROGRAM" in output or "PROFILE user-session" in output
+        check(f"(refused, the plain program starts: {command.split(' ', 1)[1]})",
+              message in output and plain and "PROFILE confined-run.firefox" not in output, output)
 
 
 def bus_checks():
