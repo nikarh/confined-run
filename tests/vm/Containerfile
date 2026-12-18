@@ -1,0 +1,11 @@
+# The image is also the disk of the VM the integration checks run in.
+FROM docker.io/library/archlinux:base-devel
+RUN sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf && pacman -Syu --noconfirm --needed \
+	apparmor python python-gobject xdg-dbus-proxy bubblewrap greetd sway xdg-desktop-portal \
+	xdg-desktop-portal-gtk firefox scdoc qemu-system-x86 linux mkinitcpio e2fsprogs \
+	&& pacman -Scc --noconfirm
+RUN sed -i 's/^MODULES=.*/MODULES=(virtio_blk virtio_pci ext4)/; s/^HOOKS=.*/HOOKS=(base udev modconf block filesystems)/' \
+	/etc/mkinitcpio.conf && mkinitcpio -k "$(ls /usr/lib/modules)" -g /boot/initrd-vm
+RUN useradd -m me && echo > /etc/fstab && systemd-machine-id-setup && \
+	systemctl mask serial-getty@ttyS0.service getty@tty1.service systemd-firstboot.service \
+		systemd-networkd-wait-online.service
