@@ -167,7 +167,13 @@ def run(name, args, own):
     except OSError:
         cwd = None
     request = {"program": name, "args": args, "env": dict(os.environ), "cwd": cwd}
-    launcher.sendmsg([json.dumps(request).encode()], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
+    try:
+        launcher.sendmsg([json.dumps(request).encode()],
+                         [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
+    except OSError as error:
+        # Nothing started: the launcher closed the connection before the request, as it does for another user
+        launcher.close()
+        plain(name, args, f"the launcher didn't take the request ({error.strerror})", own)
 
     try:
         while True:

@@ -172,6 +172,20 @@ class Launch(unittest.TestCase):
                 client.run("report", ["x"], client.__file__)
         execv.assert_called_once_with("/usr/bin/report", ["/usr/bin/report", "x"])
 
+    def test_a_closed_connection_starts_the_plain_program(self):
+        def closed():
+            ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            theirs.close()
+            return ours
+
+        with mock.patch.object(client, "connect", closed), contextlib.redirect_stderr(io.StringIO()) as err, \
+                mock.patch.object(client.os, "execv", side_effect=SystemExit(42)) as execv, \
+                mock.patch.object(client, "plain_path", return_value="/usr/bin/report"):
+            with self.assertRaises(SystemExit):
+                client.run("report", ["x"], client.__file__)
+        execv.assert_called_once_with("/usr/bin/report", ["/usr/bin/report", "x"])
+        self.assertIn("the launcher didn't take the request", err.getvalue())
+
     def test_config_error_fails_without_the_plain_program(self):
         with mock.patch.object(client.os, "execv") as execv:
             code = self.run_client("broken", [])
