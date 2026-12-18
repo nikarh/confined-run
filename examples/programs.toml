@@ -21,8 +21,8 @@ match = '^name=(electron\d+)'
 value = "/usr/lib/{1}/electron"
 
 [lists]
-# A web address or a file to open
-page = ['(https?|file|mailto):.*', 'about:blank', '/.*', '[^-:][^:]*']
+# What a browser may open: web addresses, and files by their path (with no colon, so nothing else is taken for a file)
+pages-and-files = ['(https?|file|mailto):.*', 'about:blank', '/.*', '[^-:][^:]*']
 # What the desktop programs may use on the session bus: notifications, the screen saver, and those parts of the
 # desktop portal that don't start or install other programs (not Background or DynamicLauncher)
 app-bus = [
@@ -107,10 +107,17 @@ BROWSER = "/usr/local/bin/firefox"
 
 [program.firefox]
 start = ["/usr/lib/firefox/firefox"]
-args = ["@page", '--?(new-window|new-tab|private-window)', '-P', '--ProfileManager']
 # With session-bus it gets a D-Bus of its own, and a Wayland socket marked as sandboxed (security-context-v1)
 session-bus = ["--own=org.mozilla.firefox.*", "--own=org.mpris.MediaPlayer2.firefox.*", "@app-bus"]
 system-bus = ["@app-system-bus"]
+
+# What a caller may pass, see "ARGUMENTS" in confined-run.toml(5). Firefox reads options even after --, so what it opens
+# comes right after them, and nothing may start with -. It gets -new-window https://example.org as its caller meant it
+[program.firefox.arguments]
+parser = "mozilla"
+flags = ["-new-window", "-new-tab", "-private-window", "-ProfileManager"]
+options = { "-P" = '[\w .-]+' }
+open = ["@pages-and-files"]
 
 [program.firefox.set-env]
 # Its own relay to the compositor would want the real Wayland socket
@@ -122,12 +129,18 @@ PATH = "{lib}/bin:/usr/bin"
 
 [program.chromium]
 start = ["/usr/lib/chromium/chromium"]
-args = ["@page", "--incognito", "--new-window", '--app=https?://.*', '--profile-directory=[A-Za-z0-9 ]+']
 # The key of its cookies is in the secret store
 session-bus = ["--own=org.mpris.MediaPlayer2.chromium.*", "--talk=org.freedesktop.secrets", "@app-bus"]
 system-bus = ["@app-system-bus"]
 # Without the key it discards the cookies it can't decrypt, so it waits until the secret store is unlocked
 needs-unlocked-secrets = true
+
+# Not --load-extension or --remote-debugging-port: those run other code inside it
+[program.chromium.arguments]
+parser = "chromium"
+flags = ["--incognito", "--new-window"]
+options = { "--app" = 'https?://.*', "--profile-directory" = '[A-Za-z0-9 ]+' }
+open = ["@pages-and-files"]
 
 [program.chromium.set-env]
 CHROME_DESKTOP = "chromium.desktop"
@@ -137,7 +150,6 @@ PATH = "{lib}/bin:/usr/bin"
 # The password manager, which is also the secret store (org.freedesktop.secrets) of the session
 [program.keepassxc]
 start = ["/usr/bin/keepassxc"]
-args = ["@page", "--lock", "--minimized"]
 session-bus = ["--own=org.freedesktop.secrets", "--own=org.keepassxc.KeePassXC.*", "@tray-bus", "@app-bus"]
 # Locks with the screen and before sleep
 system-bus = [
@@ -146,6 +158,12 @@ system-bus = [
     "--broadcast=org.freedesktop.login1=*@/org/freedesktop/login1",
 ]
 
+# Not --keyfile, --pw-stdin or --config
+[program.keepassxc.arguments]
+parser = "gnu"
+flags = ["--lock", "--minimized"]
+open = ['/.*', '[^-:][^:]*']
+
 [program.keepassxc.set-env]
 # It adds its SSH keys to this agent, not to whichever one the caller names
 SSH_AUTH_SOCK = "{runtime}/ssh-agent.socket"
@@ -153,17 +171,25 @@ GIO_USE_PORTALS = "1"
 PATH = "{lib}/bin:/usr/bin"
 
 # An editor works on everything, so its profile only keeps the other programs' data from it. No session-bus: it uses
-# the real ones. Not "code tunnel" or "code serve-web", and not --install-extension, --extensions-dir,
-# --extensionDevelopmentPath or --inspect: those run other code inside it
+# the real ones
 [program.code]
 aliases = ["code-oss"]
 start = ["{electron}", "/usr/lib/code/out/cli.js", "/usr/lib/code/code.mjs"]
-args = ["-", '(?!(chat|tunnel|serve-web|agents?|ext)$)[^-].*', '-[nrgdmawvhs]',
-        '--(new-window|reuse-window|goto|diff|merge|add|wait|open-url|folder-uri|file-uri)',
-        '--(version|help|status|verbose|list-extensions|show-versions|disable-extensions|disable-gpu)']
 pass-env = ["desktop", "x11", "editor"]
 # What starts when the launcher doesn't start it. By default /usr/bin/<the name it was called by>
 plain = "/usr/bin/code"
+
+# Not --install-extension, --extensions-dir, --extensionDevelopmentPath or --inspect: those run other code inside it.
+# Not "code tunnel" or "code serve-web" either: what it opens gets ./ in front (./tunnel), since VS Code takes such a
+# word for its command even after --. --goto and --diff are flags: the file and line, or the two files, are what it
+# opens. - is its standard input
+[program.code.arguments]
+parser = "gnu"
+flags = ["-n", "--new-window", "-r", "--reuse-window", "-g", "--goto", "-d", "--diff", "-m", "--merge", "-a", "--add",
+         "-w", "--wait", "--open-url", "-v", "--version", "-h", "--help", "-s", "--status", "--verbose",
+         "--list-extensions", "--show-versions", "--disable-extensions", "--disable-gpu"]
+options = { "--folder-uri" = '[^-].*', "--file-uri" = '[^-].*' }
+open = ['[^-].*', '-']
 
 [program.code.set-env]
 ELECTRON_RUN_AS_NODE = "1"

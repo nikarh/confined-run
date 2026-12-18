@@ -14,6 +14,8 @@ import json
 import os
 import pwd
 import re
+import re._constants as sre_constants
+import re._parser as sre_parser
 import selectors
 import shutil
 import signal
@@ -23,6 +25,7 @@ import subprocess
 import sys
 import tomllib
 from dataclasses import dataclass
+from functools import cache
 
 VERSION = "@VERSION@"
 LIB = "/usr/lib/confined-run"
@@ -57,7 +60,7 @@ Programs and what they may get: {CONFIG}. See confined-run(1) and confined-run.t
 PROGRAM_KEYS = {
     "start": list,
     "plain": str,
-    "args": list,
+    "arguments": dict,
     "pass-env": list,
     "set-env": dict,
     "session-bus": list,
@@ -124,11 +127,15 @@ def check_program(key, program):
     if not isinstance(program, dict):
         raise ConfigError(f"[program.{key}] is not a table")
     for name, value in program.items():
+        if name == "args":
+            raise ConfigError(f"[program.{key}]: args is now [program.{key}.arguments], see confined-run.toml(5)")
         if name not in PROGRAM_KEYS:
             raise ConfigError(f"[program.{key}]: unknown key {name}")
         kind = PROGRAM_KEYS[name]
         if not isinstance(value, kind):
             raise ConfigError(f"[program.{key}]: {name} must be a {kind.__name__}")
+        if name == "arguments":
+            continue
         items = value.values() if kind is dict else value if kind is list else []
         if not all(isinstance(item, str) for item in items):
             raise ConfigError(f"[program.{key}]: {name} may only have strings")
@@ -176,7 +183,7 @@ class Variables(dict):
         if not isinstance(spec, dict) or not all(isinstance(spec.get(k), str) for k in ("file", "match", "value")):
             raise ConfigError(f"[vars.{name}] needs file, match and value")
         with open(spec["file"], encoding="utf-8") as f:
-            found = re.search(spec["match"], f.read(), re.MULTILINE)
+            found = regex(spec["match"], re.MULTILINE).search(f.read())
         if not found:
             raise Refused(f"{spec['match']} is not in {spec['file']}")
         self[name] = re.sub(r"\{(\d+)\}", lambda m: found[int(m[1])] or "", spec["value"])
@@ -186,9 +193,56 @@ class Variables(dict):
         return re.sub(r"\{([a-z_]+)\}", lambda m: self[m[1]], value)
 
 
+# Regular expressions
+
+# What Python's re has and the regex crate of Rust doesn't: no pattern may use it, so that the config means the same to
+# a launcher written in Rust
+NOT_PORTABLE = {
+    sre_constants.ASSERT: "lookaround ((?=...), (?<=...))",
+    sre_constants.ASSERT_NOT: "lookaround ((?!...), (?<!...))",
+    sre_constants.GROUPREF: "a backreference (\\1, (?P=name))",
+    sre_constants.GROUPREF_EXISTS: "a conditional group ((?(1)...))",
+    sre_constants.ATOMIC_GROUP: "an atomic group ((?>...))",
+    sre_constants.POSSESSIVE_REPEAT: "a possessive quantifier (*+, ++, ?+)",
+}
+
+
+def not_portable(tree):
+    """The first thing in a parsed pattern that only Python has, or None."""
+    for op, value in tree:
+        if op in NOT_PORTABLE:
+            return NOT_PORTABLE[op]
+        if op is sre_constants.AT and value is sre_constants.AT_END_STRING:
+            return "\\Z (anchors aren't needed: a pattern has to match all of the value)"
+        stack = [value]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, sre_parser.SubPattern):
+                found = not_portable(item)
+                if found:
+                    return found
+            elif isinstance(item, (list, tuple)):
+                stack.extend(item)
+    return None
+
+
+@cache
+def regex(pattern, flags=re.DOTALL):
+    """The compiled pattern. Raises ConfigError for one that isn't a regular expression, or uses what Rust's regex
+    doesn't have."""
+    try:
+        compiled = re.compile(pattern, flags)
+        found = not_portable(sre_parser.parse(pattern, flags))
+    except re.error as error:
+        raise ConfigError(f"{pattern!r} is not a regular expression: {error}") from None
+    if found:
+        raise ConfigError(f"{pattern!r} uses {found}, which only some regular expressions have")
+    return compiled
+
+
 def matches(patterns, value):
     """Whether one of the regular expressions matches all of the value."""
-    return any(re.fullmatch(p, value, re.DOTALL) for p in patterns)
+    return any(regex(p).fullmatch(value) for p in patterns)
 
 
 def describe(value, limit=80):
@@ -196,13 +250,203 @@ def describe(value, limit=80):
     return text if len(text) <= limit else text[:limit] + "..."
 
 
+# The arguments: [program.<name>.arguments]
+#
+# The caller's arguments are read the way the program would read them, by the parser that models it. Everything has to
+# be declared, and the program gets a command line that the launcher writes itself: the flags, each option with its
+# value in the one form the program reads only one way, the separator, and the things to open.
+
+ARGUMENT_KEYS = {"parser": str, "flags": list, "options": dict, "open": list}
+
+# Option names as each family of programs spells them
+OPTION_NAME = {
+    "gnu": re.compile(r"-[^-=\s]|--[^=\s]+"),
+    "chromium": re.compile(r"--[^-=\s][^=\s]*"),
+    "mozilla": re.compile(r"--?[^-=\s][^=\s]*"),
+    "exact": re.compile(r"-\S+"),
+}
+PARSERS = tuple(OPTION_NAME)
+# Whether the program reads everything after -- as things to open. Mozilla programs read options anywhere
+SEPARATOR = {"gnu": True, "chromium": True, "mozilla": False, "exact": True}
+# Something to open that starts like this is a URL, or a path with a colon in its first part
+SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+@dataclass(frozen=True)
+class Grammar:
+    parser: str
+    flags: frozenset
+    # Name: the patterns of its values, one for each word it takes
+    options: dict
+    open: tuple
+
+    def key(self, name):
+        """The declared option that the caller's name stands for: Mozilla programs take -opt and --opt in any case."""
+        if self.parser != "mozilla":
+            return name
+        bare = name.lstrip("-").lower()
+        return next((declared for declared in [*self.flags, *self.options]
+                     if declared.lstrip("-").lower() == bare), name)
+
+
+NO_ARGUMENTS = Grammar("gnu", frozenset(), {}, ())
+
+
+def grammar(config, key, program):
+    """The [program.<key>.arguments] table, checked. Raises ConfigError."""
+    table = program.get("arguments")
+    if table is None:
+        return NO_ARGUMENTS
+    where = f"[program.{key}.arguments]"
+    for name, value in table.items():
+        if name not in ARGUMENT_KEYS:
+            raise ConfigError(f"{where}: unknown key {name}")
+        if not isinstance(value, ARGUMENT_KEYS[name]):
+            raise ConfigError(f"{where}: {name} must be a {ARGUMENT_KEYS[name].__name__}")
+    parser = table.get("parser")
+    if parser not in PARSERS:
+        raise ConfigError(f"{where}: parser has to be one of {', '.join(PARSERS)}"
+                          + ("" if parser is None else f", not {parser!r}"))
+    flags = table.get("flags", [])
+    if not all(isinstance(flag, str) for flag in flags):
+        raise ConfigError(f"{where}: flags may only have strings")
+    options = {}
+    for name, spec in table.get("options", {}).items():
+        values = [spec] if isinstance(spec, str) else spec
+        if not isinstance(values, list) or not values or not all(isinstance(v, str) for v in values):
+            raise ConfigError(f"{where}: the value of {name} has to be a pattern, or an array of patterns for an "
+                              f"option that takes several words")
+        if parser == "chromium" and len(values) > 1:
+            raise ConfigError(f"{where}: {name}: a switch takes one value, {name}=<value>")
+        for pattern in values:
+            try:
+                regex(pattern)
+            except ConfigError as error:
+                raise ConfigError(f"{where}: {name}: {error}") from None
+        options[name] = tuple(values)
+    seen = {}
+    for name in [*flags, *options]:
+        if not OPTION_NAME[parser].fullmatch(name):
+            raise ConfigError(f"{where}: {name!r} isn't an option as {parser} programs write it")
+        same = name.lstrip("-").lower() if parser == "mozilla" else name
+        if same in seen:
+            raise ConfigError(f"{where}: {name} is there twice" + (
+                "" if seen[same] == name else f", as {seen[same]}: mozilla programs read both the same"))
+        seen[same] = name
+    try:
+        patterns = expand_lists(config, table.get("open", []))
+    except ConfigError as error:
+        raise ConfigError(f"{where}: open: {error}") from None
+    for pattern in patterns:
+        if not isinstance(pattern, str):
+            raise ConfigError(f"{where}: open may only have strings")
+        try:
+            regex(pattern)
+        except ConfigError as error:
+            raise ConfigError(f"{where}: open: {error}") from None
+    return Grammar(parser, frozenset(flags), options, tuple(patterns))
+
+
+def read_arguments(grammar, args):
+    """The caller's arguments as the program would read them: the options, as (name, values), in their order, and the
+    things to open. Raises Refused for anything that isn't declared."""
+    options, things = [], []
+    words = iter(args)
+
+    def option(name, attached=None):
+        """An option the caller named, with the value written into the same word, if any."""
+        name = grammar.key(name)
+        if name in grammar.flags:
+            if attached is not None:
+                raise Refused(f"{name} takes no value")
+            options.append((name, ()))
+            return
+        if name not in grammar.options:
+            raise Refused(f"the option {describe(name)} isn't allowed")
+        values = [] if attached is None else [attached]
+        for _ in range(len(grammar.options[name]) - len(values)):
+            value = next(words, None)
+            if value is None:
+                count = len(grammar.options[name])
+                raise Refused(f"{name} needs {'a value' if count == 1 else f'{count} values'}")
+            values.append(value)
+        options.append((name, tuple(values)))
+
+    for word in words:
+        if word == "--":
+            things.extend(words)
+        elif grammar.parser == "gnu" and word.startswith("--"):
+            name, equals, value = word.partition("=")
+            option(name, value if equals else None)
+        elif grammar.parser == "gnu" and word.startswith("-") and word != "-":
+            # -abc is -a -b -c, until an option that takes a value: the rest of the word is its value
+            for i in range(1, len(word)):
+                name = grammar.key("-" + word[i])
+                if name in grammar.options:
+                    option(name, word[i + 1:] or None)
+                    break
+                option(name)
+        elif grammar.parser == "chromium" and word.startswith("-") and word != "-":
+            # -switch is --switch, and a value is only ever written into the same word
+            name, equals, value = word.removeprefix("-").removeprefix("-").partition("=")
+            name = "--" + name
+            if name in grammar.options and not equals:
+                raise Refused(f"{name} needs a value, written as {name}=<value>")
+            option(name, value if equals else None)
+        elif grammar.parser == "mozilla" and word.startswith("-") and word != "-":
+            name, equals, value = word.partition("=")
+            option(name, value if equals else None)
+        elif grammar.parser == "exact" and word.startswith("-") and word != "-":
+            option(word)
+        else:
+            things.append(word)
+    return options, things
+
+
+def canonical_arguments(grammar, args):
+    """The program's arguments, written by the launcher from what the caller's mean: the flags, each option with its
+    value in the one form the program reads only one way, the separator and the things to open. Raises Refused."""
+    options, things = read_arguments(grammar, args)
+    result = []
+    for name, values in options:
+        for pattern, value in zip(grammar.options.get(name, ()), values, strict=True):
+            if not regex(pattern).fullmatch(value):
+                raise Refused(f"the value {describe(value)} of {name} isn't allowed")
+        if not values:
+            result.append(name)
+        elif grammar.parser == "chromium" or (grammar.parser == "gnu" and name.startswith("--") and len(values) == 1):
+            result.append(f"{name}={values[0]}")
+        else:
+            # A word of its own: some programs read one that starts with - as an option, others as the value
+            for value in values:
+                if value.startswith("-"):
+                    raise Refused(f"the value {describe(value)} of {name} starts with -")
+            result += [name, *values]
+    for thing in things:
+        if not matches(grammar.open, thing):
+            raise Refused(f"{describe(thing)} isn't allowed to open" if grammar.open else
+                          f"{describe(thing)} isn't allowed: it may open nothing")
+    if things and SEPARATOR[grammar.parser]:
+        result.append("--")
+    for thing in things:
+        if thing == "-":
+            if not SEPARATOR[grammar.parser]:
+                raise Refused(f"- would be an option: {grammar.parser} programs have no separator")
+            result.append(thing)
+        elif thing and not thing.startswith("/") and not SCHEME.match(thing):
+            # The same file, but no word that a program could take for a command or an option: VS Code, for
+            # example, reads "tunnel" as its command even after --
+            result.append("./" + thing)
+        else:
+            result.append(thing)
+    return result
+
+
 def command_and_environment(config, program, args, caller_env, user):
     """The command line and the environment of the program, from the config and the request. Raises Refused."""
     variables = Variables(config, user)
-    allowed = expand_lists(config, program.get("args", []))
-    for arg in args:
-        if not matches(allowed, arg):
-            raise Refused(f"the argument {describe(arg)} isn't allowed")
+    key = next((k for k, v in config.get("program", {}).items() if v is program), "?")
+    arguments = canonical_arguments(grammar(config, key, program), args)
     defaults = config.get("defaults", {})
     groups = config.get("env", {})
     env = {k: variables.expand(v) for k, v in defaults.get("set-env", {}).items()}
@@ -211,10 +455,10 @@ def command_and_environment(config, program, args, caller_env, user):
             raise ConfigError(f"unknown variable group {group}: there is no [env.{group}]")
         for name, pattern in groups[group].items():
             env |= {k: v for k, v in caller_env.items()
-                    if re.fullmatch(name, k) and re.fullmatch(pattern, v, re.DOTALL)}
+                    if regex(name, 0).fullmatch(k) and regex(pattern).fullmatch(v)}
     env |= {k: variables.expand(v) for k, v in program.get("set-env", {}).items()}
     command = [variables.expand(word) for word in program["start"]]
-    return command + args, env, variables
+    return command + arguments, env, variables
 
 
 # server --check
@@ -230,11 +474,11 @@ def check_config(config, user, client=None):
     client = client or CLIENT
     errors, warnings = [], []
 
-    def regex(where, pattern, flags=0):
+    def pattern_ok(where, pattern, flags=re.DOTALL):
         try:
-            re.compile(pattern, flags)
-        except re.error as error:
-            errors.append(f"{where}: {pattern!r} is not a regular expression: {error}")
+            regex(pattern, flags)
+        except ConfigError as error:
+            errors.append(f"{where}: {error}")
 
     def strings(where, value, kind):
         if not isinstance(value, kind):
@@ -265,8 +509,8 @@ def check_config(config, user, client=None):
     for group, entries in groups.items():
         if strings(f"[env.{group}]", entries, dict):
             for name, pattern in entries.items():
-                regex(f"[env.{group}]", name)
-                regex(f"[env.{group}] {name}", pattern, re.DOTALL)
+                pattern_ok(f"[env.{group}]", name, 0)
+                pattern_ok(f"[env.{group}] {name}", pattern)
 
     def known_groups(where, names):
         for group in names:
@@ -296,7 +540,7 @@ def check_config(config, user, client=None):
                 or not all(isinstance(v, str) for v in spec.values()):
             errors.append(f"{where} needs file, match and value, all strings, and nothing else")
             continue
-        regex(where, spec["match"], re.MULTILINE)
+        pattern_ok(where, spec["match"], re.MULTILINE)
 
     def expand(where, value):
         """The value with its variables, or None when one can't be read here."""
@@ -352,8 +596,10 @@ def check_config(config, user, client=None):
             errors.append(f"{where}: start has to begin with an absolute path, not {start[0]!r}")
         for name, value in program.get("set-env", {}).items():
             expand(f"{where} set-env {name}", value)
-        for pattern in known_lists(f"{where} args", program.get("args", [])):
-            regex(f"{where} args", pattern, re.DOTALL)
+        try:
+            grammar({"lists": lists}, key, program)
+        except ConfigError as error:
+            errors.append(str(error))
         known_groups(f"{where} pass-env", program.get("pass-env", []))
         for field in ("session-bus", "system-bus"):
             for rule in known_lists(f"{where} {field}", program.get(field, [])):

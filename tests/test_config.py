@@ -1,4 +1,5 @@
-"""The server's reading of programs.toml: lookup, arguments, environment, variables, lists, refusals."""
+"""The server's reading of programs.toml: lookup, environment, variables, lists, refusals. The arguments are in
+test_arguments."""
 
 import os
 import re
@@ -76,7 +77,7 @@ class FindProgram(unittest.TestCase):
             server.find_program(config, "a")
 
     def test_wrong_types_are_errors(self):
-        for text in ['start = "/a"', 'start = ["/a"]\nargs = "x"', 'start = ["/a"]\nargs = [1]',
+        for text in ['start = "/a"', 'start = ["/a"]\narguments = "x"', 'start = ["/a"]\naliases = [1]',
                      'start = ["/a"]\nneeds-unlocked-secrets = "yes"', 'start = ["/a"]\nset-env = { A = 1 }',
                      'start = ["/a"]\nplain = ["/a"]', 'start = ["/a"]\nsecurity-context = 0']:
             with self.subTest(text=text), self.assertRaises(server.ConfigError):
@@ -92,7 +93,7 @@ class FindProgram(unittest.TestCase):
             [program.a]
             start = ["/a"]
             plain = "/usr/bin/a"
-            args = []
+            arguments = {}
             pass-env = []
             set-env = {}
             session-bus = []
@@ -102,64 +103,6 @@ class FindProgram(unittest.TestCase):
             aliases = []
         ''')
         self.assertEqual(set(server.find_program(config, "a")), set(server.PROGRAM_KEYS))
-
-
-class Arguments(unittest.TestCase):
-    CONFIG = parse('''
-        [lists]
-        page = ['https?://.*', '/.*']
-
-        [program.none]
-        start = ["/none"]
-
-        [program.empty]
-        start = ["/empty"]
-        args = []
-
-        [program.some]
-        start = ["/some", "--fixed"]
-        args = ["@page", "--new-window", '-[ab]', '.*\\.txt']
-    ''')
-
-    def command(self, name, *args):
-        return build(self.CONFIG, name, args)[0]
-
-    def test_no_args_key_allows_no_arguments(self):
-        self.assertEqual(self.command("none"), ["/none"])
-        with self.assertRaises(server.Refused):
-            self.command("none", "x")
-
-    def test_empty_args_allows_no_arguments(self):
-        with self.assertRaises(server.Refused):
-            self.command("empty", "")
-
-    def test_allowed_arguments_follow_start(self):
-        self.assertEqual(self.command("some", "--new-window", "https://example.org", "-a", "/tmp/x"),
-                         ["/some", "--fixed", "--new-window", "https://example.org", "-a", "/tmp/x"])
-
-    def test_every_argument_has_to_match(self):
-        with self.assertRaisesRegex(server.Refused, r"the argument '--load-extension=/x' isn't allowed"):
-            self.command("some", "https://example.org", "--load-extension=/x")
-
-    def test_whole_argument_has_to_match(self):
-        for arg in ["--new-window2", "x--new-window", "-ab", "notes.txt.sh", "ftp://example.org"]:
-            with self.subTest(arg=arg), self.assertRaises(server.Refused):
-                self.command("some", arg)
-
-    def test_dot_matches_newlines(self):
-        self.assertEqual(self.command("some", "a\nb.txt"), ["/some", "--fixed", "a\nb.txt"])
-        self.assertEqual(self.command("some", "https://x/\n--y"), ["/some", "--fixed", "https://x/\n--y"])
-
-    def test_long_argument_is_shortened_in_the_reason(self):
-        with self.assertRaises(server.Refused) as caught:
-            self.command("some", "--x" + "y" * 500)
-        self.assertLess(len(str(caught.exception)), 150)
-        self.assertIn("...", str(caught.exception))
-
-    def test_unknown_list_is_an_error(self):
-        config = parse('[program.a]\nstart = ["/a"]\nargs = ["@nothing"]\n')
-        with self.assertRaisesRegex(server.ConfigError, "unknown list @nothing"):
-            build(config, "a", ["x"])
 
 
 class Lists(unittest.TestCase):
@@ -267,8 +210,8 @@ class Variables(TempDir, unittest.TestCase):
         self.assertEqual(build(config, "a")[1], {"A": "/run/user/1234/bus", "B": "/usr/lib/confined-run/bin"})
 
     def test_not_in_arguments(self):
-        config = parse('[program.a]\nstart = ["/a"]\nargs = [".*"]\n')
-        self.assertEqual(build(config, "a", ["{home}"])[0], ["/a", "{home}"])
+        config = parse('[program.a]\nstart = ["/a"]\narguments = { parser = "gnu", open = [".*"] }\n')
+        self.assertEqual(build(config, "a", ["/{home}"])[0], ["/a", "--", "/{home}"])
 
     def test_unknown_variable_is_refused(self):
         config = parse('[program.a]\nstart = ["{nothing}"]\n')
@@ -379,9 +322,7 @@ class ExampleConfig(unittest.TestCase):
                 self.assertIs(server.find_program(config, key), program)
                 for alias in program.get("aliases", []):
                     self.assertIs(server.find_program(config, alias), program)
-                for field in ("args", "session-bus", "system-bus"):
-                    for pattern in server.expand_lists(config, program.get(field, [])):
-                        re.compile(pattern)
+                server.grammar(config, key, program)
                 defaults = config.get("defaults", {})
                 for group in program.get("pass-env", defaults.get("pass-env", [])):
                     self.assertIn(group, config["env"])

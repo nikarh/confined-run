@@ -40,7 +40,9 @@ class CheckConfig(TempDir, unittest.TestCase):
     def test_program_keys_and_types(self):
         self.assert_error('[program.a]\nstart = ["/a"]\nneeds-keepassxc = true\n', "unknown key needs-keepassxc")
         self.assert_error('[program.a]\nstart = "/a"\n', "start must be a list")
-        self.assert_error('[program.a]\nargs = []\n', "start is missing")
+        self.assert_error('[program.a]\narguments = {}\n', "start is missing")
+        self.assert_error('[program.a]\nstart = ["/a"]\nargs = []\n', "args is now [program.a.arguments]")
+        self.assert_error('[program.a]\nstart = ["/a"]\narguments = { flags = ["-n"] }\n', "parser has to be")
 
     def test_start_has_to_be_absolute(self):
         self.assert_error('[program.a]\nstart = ["a"]\n', "absolute path, not 'a'")
@@ -48,14 +50,19 @@ class CheckConfig(TempDir, unittest.TestCase):
         self.assertEqual(check('[program.a]\nstart = ["{home}/a"]\n'), ([], []))
 
     def test_regular_expressions_compile(self):
-        self.assert_error('[program.a]\nstart = ["/a"]\nargs = ["(x"]\n', "is not a regular expression")
-        self.assert_error('[lists]\nl = ["[x"]\n[program.a]\nstart = ["/a"]\nargs = ["@l"]\n', "not a regular")
+        self.assert_error('[program.a]\nstart = ["/a"]\narguments = { parser = "gnu", open = ["(x"] }\n',
+                          "is not a regular expression")
+        self.assert_error('[lists]\nl = ["[x"]\n[program.a]\nstart = ["/a"]\narguments = { parser = "gnu", '
+                          'open = ["@l"] }\n', "not a regular")
+        self.assert_error('[program.a]\nstart = ["/a"]\narguments = { parser = "gnu", options = { "-x" = "(" } }\n',
+                          "is not a regular expression")
         self.assert_error('[env.e]\n"(" = ".*"\n', "not a regular expression")
         self.assert_error('[env.e]\nX = "*"\n', "not a regular expression")
         self.assert_error('[vars.v]\nfile = "/f"\nmatch = "("\nvalue = "x"\n', "not a regular expression")
 
     def test_lists(self):
-        self.assert_error('[program.a]\nstart = ["/a"]\nargs = ["@none"]\n', "unknown list @none")
+        self.assert_error('[program.a]\nstart = ["/a"]\narguments = { parser = "gnu", open = ["@none"] }\n',
+                          "unknown list @none")
         self.assert_error('[program.a]\nstart = ["/a"]\nsession-bus = ["@none"]\n', "unknown list @none")
         self.assert_error('[lists]\nl = "x"\n', "[lists] l must be a list")
         self.assert_warning('[lists]\nl = ["@m"]\nm = ["x"]\n[program.a]\nstart = ["/a"]\n', "other lists")
@@ -129,7 +136,7 @@ class CheckCommand(TempDir, unittest.TestCase):
         self.assertEqual(self.run_check(path), (0, f"{path}: 2 programs, valid\n", ""))
 
     def test_invalid(self):
-        path = write_config(self.tmp, '[program.a]\nstart = ["a"]\nargs = ["(" ]\n')
+        path = write_config(self.tmp, '[program.a]\nstart = ["a"]\narguments = { parser = "gnu", open = ["("] }\n')
         code, out, err = self.run_check(path)
         self.assertEqual((code, out), (1, ""))
         self.assertIn(f"confined-run: {path}: [program.a]: start has to begin with an absolute path", err)
