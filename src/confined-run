@@ -1,0 +1,209 @@
+#!/usr/bin/python -I
+"""confined-run's client: asks the launcher of the session to start a program in its own AppArmor profile.
+
+A link named after the program leads here (/usr/local/bin/firefox -> /usr/bin/confined-run), or the name comes first:
+confined-run [--] <program> [<argument>...]. The client runs in the profile of whoever started it, and has no say in
+what the program gets: the server decides that from /etc/confined-run/programs.toml. The program takes over the
+client's standard input and output, folder and environment, as far as the config lets them pass. The client waits for
+it, passes on the signals that stop it, and ends with its exit code, as the program itself would.
+
+When the launcher refuses, for example for an argument that isn't allowed, or there is no launcher, the plain program
+starts instead, in the profile of the caller. See confined-run(1).
+"""
+
+import array
+import json
+import os
+import signal
+import socket
+import sys
+import tomllib
+
+VERSION = "@VERSION@"
+NAME = "confined-run"
+CONFIG = "/etc/confined-run/programs.toml"
+# The AppArmor profile the launcher runs in. Only a peer with this label is the launcher
+PROFILE = "confined-run"
+FORWARDED = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
+
+USAGE = f"""\
+Usage: <program> [<argument>...]   (through a link named after the program)
+       confined-run [--] <program> [<argument>...]
+       confined-run --help | --version
+
+Asks the launcher of the session to start <program> in its own AppArmor profile, with what
+{CONFIG} allows it. When the launcher refuses or isn't there, the plain program starts
+instead. See confined-run(1).
+"""
+
+
+class UsageError(Exception):
+    pass
+
+
+def parse(argv):
+    """What to do: ("help", None, []), ("version", None, []) or ("run", <program>, <arguments>).
+
+    Called through a link, the link's name is the program and all arguments are the program's."""
+    invoked = os.path.basename(argv[0]) if argv else NAME
+    if invoked != NAME:
+        return "run", invoked, list(argv[1:])
+    rest = list(argv[1:])
+    if rest[:1] == ["--"]:
+        rest = rest[1:]
+    elif rest[:1] in (["--help"], ["-h"]):
+        return "help", None, []
+    elif rest[:1] == ["--version"]:
+        return "version", None, []
+    elif rest[:1] and rest[0].startswith("-"):
+        raise UsageError(f"unknown option {rest[0]}")
+    if not rest:
+        raise UsageError("no program given")
+    name = rest[0]
+    if not name or "/" in name or name in (".", ".."):
+        raise UsageError(f"{name!r} is not a program name: the name of its link, without a folder")
+    return "run", name, rest[1:]
+
+
+def plain_path(name, config=None):
+    """What starts when the launcher doesn't start <name>: "plain" of its table in the config, or /usr/bin/<name>."""
+    path = f"/usr/bin/{name}"
+    try:
+        with open(config or CONFIG, "rb") as f:
+            programs = tomllib.load(f).get("program", {})
+        for key, program in programs.items():
+            if isinstance(program, dict) and (name == key or name in program.get("aliases", [])):
+                path = program.get("plain", path)
+                break
+    except (OSError, tomllib.TOMLDecodeError, AttributeError):
+        pass
+    return path
+
+
+def leads_here(path, own):
+    """Whether starting <path> would start this client again: a link to it, or the same file under another name."""
+    try:
+        return os.path.samefile(path, own)
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def plain(name, args, reason, own, config=None):
+    """Starts the plain program, in the caller's profile. Never returns."""
+    print(f"confined-run: {reason}, so the plain {name} starts, without its private files", file=sys.stderr,
+          flush=True)
+    path = plain_path(name, config)
+    if not isinstance(path, str) or not os.path.isabs(path):
+        sys.stderr.write(f"confined-run: the plain {name} has to be an absolute path, not {path!r}; see {CONFIG}\n")
+        sys.exit(126)
+    if leads_here(path, own):
+        sys.stderr.write(f"confined-run: the plain {name}, {path}, is confined-run itself; "
+                         f"set plain to the real program in [program.{name}] of {CONFIG}\n")
+        sys.exit(126)
+    try:
+        os.execv(path, [path, *args])
+    except OSError as error:
+        sys.stderr.write(f"confined-run: {path}: {error.strerror}\n")
+        sys.exit(127 if isinstance(error, FileNotFoundError) else 126)
+
+
+def outside_uid(uid, uid_map):
+    """The user ID outside of the user namespace that /proc/self/uid_map describes."""
+    for line in uid_map.splitlines():
+        try:
+            inside, outside, count = map(int, line.split())
+        except ValueError:
+            continue
+        if inside <= uid < inside + count:
+            return outside + uid - inside
+    return uid
+
+
+def user():
+    """The user outside of a user namespace, such as one of unshare or a sandbox: the address is that one's."""
+    try:
+        with open("/proc/self/uid_map", encoding="utf-8") as f:
+            return outside_uid(os.getuid(), f.read())
+    except OSError:
+        return os.getuid()
+
+
+def connect():
+    """Only to the real one: the profile tells. A program of the session can't take its address, but one outside the
+    session could, before the launcher is there."""
+    launcher = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+    launcher.connect(f"\0confined-run/{user()}")
+    label = launcher.getsockopt(socket.SOL_SOCKET, socket.SO_PEERSEC, 256).split(b"\0")[0].decode(errors="replace")
+    if label.split(" ")[0] != PROFILE:
+        launcher.close()
+        raise ConnectionRefusedError(f"the launcher's address is taken by {label}")
+    return launcher
+
+
+def run(name, args, own):
+    try:
+        launcher = connect()
+    except OSError as error:
+        plain(name, args, f"no launcher ({error})", own)
+
+    def forward(number, _frame):
+        try:
+            launcher.send(json.dumps({"kill": number}).encode())
+        except OSError:
+            pass
+
+    for number in FORWARDED:
+        signal.signal(number, forward)
+
+    fds = []
+    for fd in (0, 1, 2):
+        try:
+            os.fstat(fd)
+        except OSError:
+            break
+        fds.append(fd)
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = None
+    request = {"program": name, "args": args, "env": dict(os.environ), "cwd": cwd}
+    launcher.sendmsg([json.dumps(request).encode()], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
+
+    try:
+        while True:
+            data = launcher.recv(65536)
+            if not data:
+                sys.exit(f"confined-run: the launcher went away while starting {name}")
+            message = json.loads(data)
+            if "refused" in message:
+                launcher.close()
+                plain(name, args, message["refused"], own)
+            elif "error" in message:
+                sys.exit(f"confined-run: {name}: {message['error']}")
+            elif "exit" in message:
+                sys.exit(message["exit"])
+            elif "signal" in message:
+                signal.signal(message["signal"], signal.SIG_DFL)
+                os.kill(os.getpid(), message["signal"])
+                sys.exit(128 + message["signal"])
+    finally:
+        launcher.close()
+
+
+def main(argv=None):
+    argv = sys.argv if argv is None else argv
+    try:
+        action, name, args = parse(argv)
+    except UsageError as error:
+        sys.stderr.write(f"confined-run: {error}\n\n{USAGE}")
+        sys.exit(2)
+    if action == "help":
+        print(USAGE, end="")
+    elif action == "version":
+        print(f"confined-run {VERSION}")
+    else:
+        run(name, args, os.path.abspath(__file__))
+
+
+if __name__ == "__main__":
+    main()
