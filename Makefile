@@ -38,7 +38,7 @@ build/examples/%: examples/% VERSION
 	$(SUBST) $< > $@
 
 check:
-	$(PYTHON) -I -m unittest discover -s tests -t . -v
+	$(PYTHON) -I -B -m unittest discover -s tests -t . -v
 
 # Parses the example AppArmor profiles, without loading them
 check-profiles: $(EXAMPLES)
