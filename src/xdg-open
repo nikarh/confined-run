@@ -1,0 +1,61 @@
+#!/usr/bin/python -I
+"""xdg-open for the programs that confined-run starts: asks the desktop portal (org.freedesktop.portal.OpenURI), which
+runs outside of their limits, to open a link, a file or a folder with the program the user chose for it.
+
+Put {lib}/bin first in a program's PATH in /etc/confined-run/programs.toml, and let its D-Bus filter talk to
+org.freedesktop.portal.OpenURI. See confined-run.toml(5).
+"""
+
+import os
+import sys
+
+VERSION = "@VERSION@"
+USAGE = """\
+Usage: xdg-open <link or file>
+       xdg-open --help | --version
+
+Opens a link, a file or a folder through the desktop portal, with the program the user chose for it.
+"""
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv in (["--help"], ["-h"]):
+        print(USAGE, end="")
+        return
+    if argv == ["--version"]:
+        print(f"xdg-open (confined-run) {VERSION}")
+        return
+    if len(argv) != 1:
+        sys.stderr.write(USAGE)
+        sys.exit(1)
+    target = argv[0]
+
+    import gi  # pylint: disable=import-outside-toplevel
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib  # pylint: disable=import-outside-toplevel
+
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        call = ("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.OpenURI")
+        path = Gio.File.new_for_commandline_arg(target).get_path()
+        if path:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+            except OSError as error:
+                sys.stderr.write(f"xdg-open: {path}: {error.strerror}\n")
+                sys.exit(2)
+            files = Gio.UnixFDList.new()
+            method = "OpenDirectory" if os.path.isdir(path) else "OpenFile"
+            bus.call_with_unix_fd_list_sync(*call, method, GLib.Variant("(sha{sv})", ("", files.append(fd), {})),
+                                            None, Gio.DBusCallFlags.NONE, -1, files)
+        else:
+            bus.call_sync(*call, "OpenURI", GLib.Variant("(ssa{sv})", ("", target, {})), None,
+                          Gio.DBusCallFlags.NONE, -1)
+    except GLib.Error as error:
+        sys.stderr.write(f"xdg-open: {error.message}\n")
+        sys.exit(4)
+
+
+if __name__ == "__main__":
+    main()
