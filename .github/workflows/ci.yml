@@ -24,7 +24,7 @@ jobs:
       - name: Install the tools
         run: |
           sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
-          pacman -Syu --noconfirm --needed git python apparmor scdoc ruff shellcheck
+          pacman -Syu --noconfirm --needed git python python-gobject xdg-dbus-proxy apparmor scdoc ruff shellcheck
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The man pages, the programs and the examples with the version and the paths
       - run: make all
@@ -40,6 +40,14 @@ jobs:
           make install DESTDIR="$RUNNER_TEMP/root"
           "$RUNNER_TEMP/root/usr/bin/confined-run" --version
           "$RUNNER_TEMP/root/usr/lib/confined-run/server" --check examples/programs.toml
+      # As Publish builds it, from the source archive of the commit
+      - name: The Arch Linux package
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          scripts/source-archive.sh "$RUNNER_TEMP/dist" HEAD
+          scripts/package.sh "$RUNNER_TEMP/dist/confined-run.tar.gz" "$RUNNER_TEMP/dist"
+          pacman -U --noconfirm "$RUNNER_TEMP/dist/confined-run.pkg.tar.zst"
+          confined-run --version
 
   python311:
     name: tests on Python 3.11
