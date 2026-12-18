@@ -27,12 +27,13 @@ Each program has a table *[program.*_name_*]*. _name_ is the name the client is 
 first argument of *confined-run*. Unknown keys and values of the wrong type are errors: the program doesn't start.
 
 *start* (array of strings, required)
-	The command. The request's arguments follow it. Its first word needs a *px* rule in the AppArmor profile
+	The command. The arguments follow it, as the launcher writes them (see *ARGUMENTS*). Its first word needs a *px*
+	rule in the AppArmor profile
 	*confined-run*, which leads to the program's profile; nothing else can be started. Variables are expanded.
 
-*args* (array of strings)
-	Regular expressions. Each argument of the request has to match one of them, all of the argument. Without *args*, or
-	with an empty array, no argument is allowed. _@name_ stands for the list _name_.
+*[program.*_name_*.arguments]* (table)
+	What a caller may pass, see *ARGUMENTS*. Without it, no argument is allowed. (Before 0.2.0 this was *args*, a list
+	of patterns for each argument on its own: it is an error now.)
 
 *pass-env* (array of strings)
 	Groups of *[env]* whose variables pass from the caller. Replaces *pass-env* of *[defaults]*.
@@ -74,11 +75,71 @@ first argument of *confined-run*. Unknown keys and values of the wrong type are 
 
 The first table whose name or aliases have the requested name is the program. A name in no table is refused.
 
+# ARGUMENTS
+
+The launcher reads the caller's arguments the way the program would, with a *parser* that models how the program reads
+its command line. Every option has to be declared, and every value and everything to open has to match its pattern.
+Anything else refuses the start (see *PLAIN PROGRAM*). The program never gets the caller's words: the launcher writes
+its command line itself, in one form that it reads only one way:
+
+	*start*, the flags and the options in the caller's order, each option with its value as below, the separator *--*
+	(not for *mozilla*, and only when there is something to open), and the things to open.
+
+For example, with the table below *code -ng --profile work tunnel* starts *code -n -g --profile=work -- ./tunnel*.
+
+```
+[program.code.arguments]
+parser  = "gnu"
+flags   = ["-n", "--new-window", "-g", "--goto"]
+options = { "--profile" = '[\\w .-]+' }
+open    = ['(https?|file|vscode):.*', '/.*', '[^-].*', '-']
+```
+
+*parser* (string, required)
+	How the program reads its command line, one of:
+
+	*gnu*: as *getopt_long*(3) reads it. *-abc* is *-a -b -c*, until an option that takes a value, which is the rest
+	of the word or the next one (*-pwork*, *-p work*). A long option's value comes after *=* or in the next word
+	(*--profile=work*, *--profile work*). The next word is the value even if it starts with *-*. Options may come after
+	things to open. *--* ends the options. The program gets a long option as *--name=value*, a short one as *-p value*,
+	which yargs and minimist (VS Code), Qt's QCommandLineParser (KeePassXC) and Rust's clap (Zed) read the same way.
+
+	*chromium*: as Chromium and Electron do. A switch is *--switch* or *-switch*, its value only ever after *=*, and
+	*--* ends the switches. The program gets *--switch=value*.
+
+	*mozilla*: as Firefox and Thunderbird do. An option is *-opt* or *--opt*, in any case, its value in the next word
+	or after *=*. Firefox reads options anywhere, even after *--*: the caller's *--* ends the options, but the program
+	gets no separator, and what it opens comes right after the options. It gets *-opt value*, with the option as this
+	table writes it.
+
+	*exact*: each option is one word, exactly as declared, its value the next word: no combining, no *=*. *--* ends the
+	options. For programs with a parser of their own, such as Telegram and hyprlock. The program gets *-opt value*.
+
+*flags* (array of strings)
+	The options that take no value, each written as the program spells it: *-n* and *--new-window* are two entries.
+	For *gnu*, a short option is one character after *-*. For *chromium*, write switches with *--*.
+
+*options* (table)
+	The options that take a value: each key is an option, written as in *flags*, and its value the pattern that the
+	option's value has to match. An option that takes several words has an array of patterns, one for each word
+	(Zed's *--diff* _old_ _new_: *"--diff" = ['.+', '.+']*); its values are separate words for every parser but
+	*chromium*, which has no such switches.
+
+*open* (array of strings)
+	Patterns for everything else: the files, folders and links to open. Each has to match one of them. Empty or
+	missing: nothing to open. _@name_ stands for the list _name_.
+
+A value that the program gets as a word of its own (a short option's, or any value for *mozilla* and *exact*) may not
+start with *-*: some programs read such a word as the value, others as an option. A thing to open that is neither an
+absolute path, nor a URL (*scheme:*...), nor *-* gets *./* in front: the same file, but no word that a program could
+take for a command or an option. VS Code, for example, reads *code -- tunnel* as its command *tunnel*. With *mozilla*,
+*-* alone is refused, since there is no separator.
+
 # VARIABLES
 
 In *start*, *set-env*, *session-bus* and *system-bus*, and in *set-env* of *[defaults]*, *{*_name_*}* is replaced by a
 variable. Names are lowercase letters and *\_*; anything else in braces stays as it is. Arguments, *plain* and the
-patterns of *args* and *[env]* are not expanded.
+patterns of *[program.*_name_*.arguments]* and *[env]* are not expanded.
 
 *{home}*
 	The user's home folder.
@@ -106,7 +167,7 @@ can't be read is an error.
 
 # LISTS
 
-*[lists]* has arrays of strings. In *args*, *session-bus* and *system-bus*, an entry _@name_ stands for all entries of
+*[lists]* has arrays of strings. In *open*, *session-bus* and *system-bus*, an entry _@name_ stands for all entries of
 _name_, in place. Lists don't contain other lists: an _@_ inside a list is taken as it is. An unknown list is an error.
 
 # ENVIRONMENT GROUPS
@@ -132,13 +193,16 @@ environment passes.
 
 # REGULAR EXPRESSIONS
 
-Python's syntax (*re*). A pattern has to match all of the argument, name or value (as with *^...$*, without
-exceptions for a final newline), and *.* matches newlines too: *'.\*'* allows any value, also one over several lines.
-Only *match* in *[vars]* searches instead.
+The syntax of Python's *re*, without what the *regex* crate of Rust lacks: no lookaround (*(?=*, *(?!*, *(?<=*,
+*(?<!*), backreferences, conditional or atomic groups, possessive quantifiers or *\\Z*. Those are errors, so that the
+file means the same to a launcher written in Rust. A pattern has to match all of the value, the name or the thing to
+open (as with *^...$*, without exceptions for a final newline), and *.* matches newlines too: *'.\*'* allows any value,
+also one over several lines. Only *match* in *[vars]* searches instead.
 
 # PLAIN PROGRAM
 
-When the launcher refuses a start (the name isn't here, an argument isn't allowed, a variable can't be found), or isn't
+When the launcher refuses a start (the name isn't here, an option, a value or a thing to open isn't allowed, a
+variable can't be found), or isn't
 there, the client executes the plain program itself: *plain*, or _/usr/bin/<name>_. It gets all arguments and the
 caller's whole environment, and runs in the caller's profile, so without access to the private data. It has to be the
 real program: the client fails instead of executing a link to itself, but can't detect a script that starts the link
@@ -151,7 +215,7 @@ the plain program doesn't start: the client fails.
 
 ```
 [lists]
-page = ['(https?|file):.*', '/.*']
+pages-and-files = ['(https?|file):.*', '/.*', '[^-:][^:]*']
 
 [env.desktop]
 WAYLAND_DISPLAY = 'wayland-\\d+'
@@ -167,8 +231,13 @@ XDG_RUNTIME_DIR = "{runtime}"
 
 [program.firefox]
 start = ["/usr/lib/firefox/firefox"]
-args = ["@page", "--new-window", "--private-window"]
 session-bus = ["--talk=org.freedesktop.Notifications"]
+
+[program.firefox.arguments]
+parser = "mozilla"
+flags = ["-new-window", "-private-window"]
+options = { "-P" = '[\\w .-]+' }
+open = ["@pages-and-files"]
 
 [program.firefox.set-env]
 PATH = "{lib}/bin:/usr/bin"
