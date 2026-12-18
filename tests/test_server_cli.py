@@ -55,8 +55,8 @@ class SessionWithoutTheLauncher(unittest.TestCase):
         self.assertFalse(ignored & (1 << (signal.SIGXFSZ - 1)))
 
     def test_exit_status_is_the_session_s(self):
-        result = subprocess.run([sys.executable, "-I", "-B", str(SRC / "server"), "--session", "/bin/sh", "-c", "exit 5"],
-                                capture_output=True, timeout=30, check=False)
+        result = subprocess.run([sys.executable, "-I", "-B", str(SRC / "server"), "--session", "/bin/sh", "-c",
+                                 "exit 5"], capture_output=True, timeout=30, check=False)
         self.assertEqual(result.returncode, 5)
 
 

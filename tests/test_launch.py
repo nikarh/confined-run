@@ -123,7 +123,8 @@ class Launch(unittest.TestCase):
         self.fail("the client returned")
 
     def spawn_client(self, name, *args):
-        return subprocess.Popen([sys.executable, "-I", "-B", "-c", CLIENT, str(ROOT), "@" + self.address[1:], name, *args],
+        return subprocess.Popen([sys.executable, "-I", "-B", "-c", CLIENT, str(ROOT), "@" + self.address[1:], name,
+                                 *args],
                                 stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
 
     def test_folder_environment_and_arguments(self):
