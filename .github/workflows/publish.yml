@@ -1,9 +1,9 @@
 name: Publish
 
-# Makes the source archive of a release, confined-run.tar.gz (everything under confined-run/), checks that it builds,
-# tests and installs, and signs and uploads it with SHA256SUMS. Runs when a release is published, and for the `latest`
-# pre-release when the Latest workflow calls it (then VERSION in the archive has the version suffix of the build). The
-# archive gets a signed GitHub attestation of its provenance. Run by hand, it publishes a release's tag again.
+# Builds, signs and uploads the release files when a release is published, and for the `latest` pre-release when the
+# Latest workflow calls it (then VERSION in the source archive has the version suffix of the build). Then adds the
+# package to the pacman repositories: pacman-<arch> have the releases, pacman-latest-<arch> the builds of main. Run by
+# hand with repositories-only, it adds the package a release has already to the repositories again, without building.
 on:
   release:
     types: [published]
@@ -21,6 +21,10 @@ on:
       tag:
         description: Release tag to (re)publish, e.g. v0.2.0
         required: true
+      repositories-only:
+        description: Only add the release's package to the pacman repositories, without building it again
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -30,45 +34,65 @@ env:
 
 jobs:
   build:
-    name: Build the source archive
+    name: Build
     # Only releases are built when published: the Latest workflow creates the `latest` pre-release once and publishes
-    # it itself.
+    # it itself, and the pacman repository releases have no files of their own.
     if: >-
       github.repository_owner == 'nikarh'
       && (github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v'))
+      && !inputs.repositories-only
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
+    container: docker.io/library/archlinux:base-devel
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: read
-      # A signed attestation (Sigstore, through GitHub's OIDC token) of the archive's provenance.
+      # Signed attestations (Sigstore, through GitHub's OIDC token) of the archive and the package.
       id-token: write
       attestations: write
     steps:
+      - name: Install the tools
+        run: |
+          sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
+          pacman -Syu --noconfirm --needed git python python-gobject xdg-dbus-proxy scdoc
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TAG }}
+          # The commit's time for the archive, and whether the version's tag is out for the package's version
+          fetch-depth: 0
+      # The container runs as root, the checkout belongs to the runner's user
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Check the tag matches the version
         if: startsWith(env.TAG, 'v')
         run: test "$TAG" = "v$(cat VERSION)"
-      - name: Make the archive
+      - name: The source archive
         env:
           SUFFIX: ${{ inputs.version-suffix }}
         run: scripts/source-archive.sh out HEAD "$SUFFIX"
-      - name: Build, test and install what is in it
+      # Built from the archive, with make check in its check()
+      - name: The Arch Linux package
+        run: scripts/package.sh out/confined-run.tar.gz out
+      - name: Check the package installs and runs
         run: |
           set -euo pipefail
-          sudo apt-get update -q && sudo apt-get install -qy scdoc
-          mkdir -p "$RUNNER_TEMP/src" && tar -C "$RUNNER_TEMP/src" -xzf out/confined-run.tar.gz
-          cd "$RUNNER_TEMP/src/confined-run"
-          make all
-          make check
-          make install DESTDIR="$RUNNER_TEMP/root"
-          "$RUNNER_TEMP/root/usr/bin/confined-run" --version
-          test "$("$RUNNER_TEMP/root/usr/bin/confined-run" --version)" = "confined-run $(cat VERSION)"
-      - name: Attest the provenance of the archive
+          pacman -U --noconfirm out/confined-run.pkg.tar.zst
+          version=$(tar -xzOf out/confined-run.tar.gz confined-run/VERSION)
+          test "$(confined-run --version)" = "confined-run $version"
+          /usr/lib/confined-run/server --check examples/programs.toml
+          # The image's pacman.conf doesn't extract documentation, so those are looked for in the package
+          files=$(tar -tf out/confined-run.pkg.tar.zst)
+          for f in usr/share/man/man5/confined-run.toml.5.gz usr/share/doc/confined-run/examples/programs.toml \
+            usr/share/licenses/confined-run/LICENSE-MIT usr/lib/confined-run/bin/xdg-open; do
+            grep -qxF "$f" <<<"$files" || { echo "the package has no $f" >&2; exit 1; }
+          done
+      - name: Attest the provenance of the archive and the package
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: out/confined-run.tar.gz
+          subject-path: |
+            out/confined-run.tar.gz
+            out/confined-run.pkg.tar.zst
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
@@ -115,3 +139,63 @@ jobs:
           gh release view "$TAG" --json assets --jq '.assets[].name' | while IFS= read -r name; do
             [[ -e release/$name ]] || gh release delete-asset "$TAG" "$name" --yes
           done
+
+  pacman:
+    name: pacman repository (${{ matrix.arch }})
+    needs: [upload]
+    # After the upload, or with repositories-only on their own.
+    if: >-
+      !cancelled() && (needs.upload.result == 'success'
+      || (inputs.repositories-only && github.repository_owner == 'nikarh'))
+    strategy:
+      matrix:
+        # The package is for any architecture, and pacman's $arch is the machine's: it goes into both repositories.
+        arch: [x86_64, aarch64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    container: docker.io/library/archlinux:base
+    environment: release
+    defaults:
+      run:
+        shell: bash
+    # The database is downloaded, changed and uploaded again.
+    concurrency:
+      group: pacman-${{ (inputs.tag || github.event.release.tag_name) == 'latest' && 'latest-' || '' }}${{ matrix.arch }}
+      cancel-in-progress: false
+    steps:
+      - run: pacman -Syu --noconfirm --needed git github-cli
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          sparse-checkout: scripts
+      # The files of the release, so the repositories have exactly those.
+      - name: Download the package from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --dir release --pattern SHA256SUMS --pattern confined-run.pkg.tar.zst
+          cd release && sha256sum --ignore-missing --strict -c SHA256SUMS
+      - name: Import the signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: gpg --batch --import <<<"$GPG_PRIVATE_KEY"
+      - name: Generate GitHub token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: generate-token
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+      # Releases are kept for good; of the builds of main, the newest 100.
+      - name: Add the package to the repository
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          if [[ "$TAG" == latest ]]; then
+            scripts/pacman-repo.sh pacman-latest-${{ matrix.arch }} 100 release/confined-run.pkg.tar.zst
+          else
+            scripts/pacman-repo.sh pacman-${{ matrix.arch }} 0 release/confined-run.pkg.tar.zst
+          fi

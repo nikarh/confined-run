@@ -79,7 +79,7 @@ jobs:
   publish:
     name: Publish
     needs: tag
-    # Publish attests the source archive: a called workflow gets no more permissions than these.
+    # Publish attests the archive and the package: a called workflow gets no more permissions than these.
     permissions:
       contents: read
       id-token: write
