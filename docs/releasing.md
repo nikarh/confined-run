@@ -2,20 +2,33 @@
 
 ## How a release happens
 
-1. Run the **Create a release PR** workflow (Actions → Create a release PR → patch / minor / major). It bumps the
-   version in `VERSION` (`scripts/bump-version.sh`), regenerates `CHANGELOG.md` with git-cliff from the conventional
-   commits, and opens a pull request titled `Release vX.Y.Z` with the release notes as its body.
+1. Run the **Create a release PR** workflow (Actions → Create a release PR → patch / minor / major; `current` keeps the
+   version, which the first release, v0.1.0, takes). It bumps the version in `VERSION` (`scripts/bump-version.sh`),
+   regenerates `CHANGELOG.md` with git-cliff from the conventional commits, and opens a pull request titled `Release
+   vX.Y.Z` with the release notes as its body.
 2. Review and merge it. The **Release** workflow tags the merge commit and creates the GitHub release with the notes.
 3. The **Publish** workflow makes the source archive with `scripts/source-archive.sh` (`git archive`, everything under
    `confined-run/`, reproducible), checks that the tag matches `VERSION`, builds, tests and installs what is in it,
-   signs a GitHub attestation of its provenance, writes `SHA256SUMS` and its GPG signature, and uploads them to the
-   release.
+   builds the Arch Linux package from it (`packaging/arch/PKGBUILD`, through `scripts/package.sh`, whose `check()` runs
+   `make check`) and installs it, signs GitHub attestations of the provenance of both, writes `SHA256SUMS` and its GPG
+   signature, and uploads them to the release.
+4. Publish then adds the package to the `confined-run` pacman repositories (`scripts/pacman-repo.sh`), kept in
+   pre-releases of their own: `pacman-x86_64` and `pacman-aarch64` for releases, `pacman-latest-x86_64` and
+   `pacman-latest-aarch64` for builds of main. The package is for any architecture, so each of them gets it. Each holds
+   the repository database (`confined-run.db`, `confined-run.files`) and the packages under versioned names
+   (`confined-run-0.1.0-1-any.pkg.tar.zst`), each with its signature (`.sig`) by the release signing key, as are the
+   database files. Older packages stay: every release, and the newest 100 builds of main. A version that is there
+   already is never replaced, since pacman caches packages by name. The pre-releases are created on the first publish.
+   Run by hand (Actions → Publish, with `repositories-only`), Publish adds a release's package to the repositories
+   again without building it.
 
 Every push to `main` also updates the `latest` pre-release (the **Latest** workflow): the tag moves to the new commit,
 the notes list the unreleased changes, and Publish uploads the same files, signed the same way, with `VERSION` in the
 archive marked as a build of main (`0.1.1-dev.205+abc1234`: the commits up to it, so it grows with every push, and the
-commit), which `confined-run --version` prints. The pre-release is never marked as GitHub's latest release, so
-`releases/latest` keeps pointing at the newest `vX.Y.Z`.
+commit), which `confined-run --version` prints. Its package takes that number as an Arch Linux version that is newer
+than the release once it is out and older before it (`0.1.1.dev205.abc1234` or `0.1.1dev205.abc1234`), so pacman
+upgrades from one build to the next and from the last build to the release. The pre-release is never marked as GitHub's
+latest release, so `releases/latest` keeps pointing at the newest `vX.Y.Z`.
 
 Asset names never change, so `https://github.com/nikarh/confined-run/releases/latest/download/<name>` always points
 at the newest file:
@@ -23,10 +36,12 @@ at the newest file:
 | Asset | Contents |
 | --- | --- |
 | `confined-run.tar.gz` | The source: `make`, `make check`, `make install` (see the README) |
-| `SHA256SUMS`, `SHA256SUMS.asc` | The archive's checksum and its detached GPG signature |
+| `confined-run.pkg.tar.zst` | The Arch Linux package (`any`), built from the archive |
+| `SHA256SUMS`, `SHA256SUMS.asc` | The checksums of both and their detached GPG signature |
 
-The Arch Linux package in [arch-repo](https://github.com/nikarh/arch-repo) builds from a release's
-`confined-run.tar.gz`, at `https://github.com/nikarh/confined-run/releases/download/vX.Y.Z/confined-run.tar.gz`.
+The pacman repositories' pre-releases (`pacman-x86_64`, `pacman-aarch64`, `pacman-latest-x86_64`,
+`pacman-latest-aarch64`) have `confined-run.db`, `confined-run.files`, the packages
+`confined-run-<version>-1-any.pkg.tar.zst`, and a `.sig` of each.
 
 Dependabot's pull requests are merged by the **Auto-merge** workflow once every required check is green.
 
@@ -34,8 +49,8 @@ Dependabot's pull requests are merged by the **Auto-merge** workflow once every 
 
 The required checks of the `main` ruleset are the CI jobs `build, lint, tests` (in an Arch Linux container: the man
 pages, ruff, the unit tests, the example profiles parsed by AppArmor 5.0's parser, shellcheck, the pinned and allowed
-actions, an install into a folder) and `tests on Python 3.11`, and `dependency review`. The CI job
-`integration (VM)` runs `tests/vm/run.sh` with KVM; it is not required.
+actions, an install into a folder, the Arch Linux package built and installed) and `tests on Python 3.11`, and
+`dependency review`. The CI job `integration (VM)` runs `tests/vm/run.sh` with KVM; it is not required.
 
 ## One-time setup
 

@@ -109,8 +109,37 @@ write. confined-run is one part of a configuration that has to be right as a who
 
 ## Install
 
-**Arch Linux**: a package `confined-run` will be in [arch-repo](https://github.com/nikarh/arch-repo), built from the
-release's source archive. (Not published yet.)
+**Arch Linux**: add the `confined-run` pacman repository, so that `pacman -Syu` keeps it up to date. Trust the
+release signing key, which signs the packages and the repository:
+
+```sh
+curl -fL https://raw.githubusercontent.com/nikarh/confined-run/main/docs/signing-key.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key <FINGERPRINT>
+```
+
+Add it to `/etc/pacman.conf`, then install:
+
+```ini
+[confined-run]
+Server = https://github.com/nikarh/confined-run/releases/download/pacman-$arch
+```
+
+```sh
+sudo pacman -Syu confined-run
+```
+
+The repository has the newest version; older ones stay in it and install with `sudo pacman -U
+https://github.com/nikarh/confined-run/releases/download/pacman-x86_64/confined-run-0.1.0-1-any.pkg.tar.zst`. Without
+the repository, take `confined-run.pkg.tar.zst` from a [release](https://github.com/nikarh/confined-run/releases) and
+`sudo pacman -U` it.
+
+**Builds of main**: the [`latest`](https://github.com/nikarh/confined-run/releases/tag/latest) pre-release has the
+same files, built and signed from the newest commit of `main`. `confined-run --version` prints something like
+`0.1.0-dev.205+abc1234`: the number of commits on `main` up to it, and the commit. Its package is versioned by that
+number, older than the release `0.1.0` before that is out and newer after (`0.1.0dev205.abc1234`,
+`0.1.0.dev205.abc1234`), so pacman upgrades from one to the next. It has a repository of its own:
+`Server = https://github.com/nikarh/confined-run/releases/download/pacman-latest-$arch`. The repositories of releases
+keep every release; those of `main` keep its last 100 builds.
 
 **From source**: `make` needs `scdoc` for the man pages.
 
@@ -278,9 +307,9 @@ Programs and what they may get: /etc/confined-run/programs.toml. See confined-ru
 
 ## Verify downloads
 
-Each release has `confined-run.tar.gz` (the source, which `make install` builds), `SHA256SUMS` and its GPG signature
-`SHA256SUMS.asc`, signed by "confined-run releases" (`<FINGERPRINT>`, ed25519). The public key is
-[`docs/signing-key.asc`](docs/signing-key.asc).
+Each release has `confined-run.tar.gz` (the source, which `make install` builds), `confined-run.pkg.tar.zst` (the Arch
+Linux package, built from it), `SHA256SUMS` and its GPG signature `SHA256SUMS.asc`, signed by "confined-run
+releases" (`<FINGERPRINT>`, ed25519). The public key is [`docs/signing-key.asc`](docs/signing-key.asc).
 
 ```sh
 base=https://github.com/nikarh/confined-run/releases/latest/download
