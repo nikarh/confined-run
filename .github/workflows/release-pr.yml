@@ -12,11 +12,12 @@ on:
     inputs:
       version:
         type: choice
-        description: Version update
+        description: Version update (current releases the version in VERSION as it is, for the first release)
         options:
           - patch
           - minor
           - major
+          - current
 
 jobs:
   release-pr:
