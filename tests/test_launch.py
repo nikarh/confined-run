@@ -32,7 +32,7 @@ HOME = "{home}"
 
 [program.report]
 start = ["/bin/sh", "-c", 'printf "%s\\n" "$PWD" "$FOO" "${BAR-unset}" "$HOME" "$@" > "$OUT"', "sh"]
-args = ['[a-z ]+']
+arguments = { parser = "gnu", flags = ["-v"], open = ['[a-z ]+'] }
 
 [program.status]
 start = ["/bin/sh", "-c", 'exit 7']
@@ -131,14 +131,14 @@ class Launch(unittest.TestCase):
         cwd = os.getcwd()
         os.chdir(self.tmp)
         try:
-            code = self.run_client("report", ["one two", "three"], FOO="ok fine", BAR="not passed")
+            code = self.run_client("report", ["one two", "-v", "three"], FOO="ok fine", BAR="not passed")
         finally:
             os.chdir(cwd)
         self.assertEqual(code, 0)
         with open(self.out, encoding="utf-8") as f:
             self.assertEqual(f.read().splitlines(),
                              [os.path.realpath(self.tmp), "ok fine", "unset", server.User.current().home,
-                              "one two", "three"])
+                              "-v", "--", "./one two", "./three"])
 
     def test_variable_with_a_value_that_isn_t_allowed(self):
         self.assertEqual(self.run_client("report", [], FOO="not ok"), 0)

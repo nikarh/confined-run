@@ -25,6 +25,12 @@ int main(int argc, char **argv) {
 		close(fd);
 	}
 	printf("PROFILE %s\n", label);
+	// The command line as the launcher wrote it, each word in brackets
+	printf("ARGV");
+	for (int i = 1; i < argc; i++) {
+		printf(" [%s]", argv[i]);
+	}
+	printf("\n");
 	fflush(stdout);
 
 	char *chain = getenv("CHAIN");
@@ -42,6 +48,9 @@ int main(int argc, char **argv) {
 	extern char **environ;
 	int unread = 0;
 	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--") == 0) {
+			continue;
+		}
 		if (strcmp(argv[i], "/print-env") == 0) {
 			for (char **e = environ; *e != NULL; e++) {
 				printf("ENV %s\n", *e);

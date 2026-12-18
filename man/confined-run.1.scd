@@ -45,8 +45,9 @@ The client runs in the profile of whoever started it and has no say in what the 
 abstract socket _@confined-run/<uid>_, with the user ID outside of any user namespace it runs in (read from
 _/proc/self/uid_map_), and talks only to a peer whose AppArmor label (*SO_PEERSEC*) is *confined-run*. It sends the
 name, the arguments, its environment, its current folder and its standard input, output and error. The program gets
-the standard input, output and error, and the folder (or home, when that folder can't be entered there), and of the
-arguments and the environment what the config allows.
+the standard input, output and error, the folder (or home, when that folder can't be entered there), and of the
+environment what the config allows. Its arguments the server writes itself, from what the caller's mean, as the
+config's *[program.*_name_*.arguments]* allows: see *ARGUMENTS* in *confined-run.toml*(5).
 
 The client then waits for the program and ends as it ends: with its exit code, or killed by the same signal. *SIGTERM*,
 *SIGINT*, *SIGHUP* and *SIGQUIT* sent to the client are passed on to the program, so a service manager or a terminal can
@@ -90,8 +91,9 @@ The filter and the compositor's socket stop when the program ends. The server's 
 
 *server --check* [_file_] checks a config, by default _/etc/confined-run/programs.toml_, without starting anything:
 that it is TOML, every key of every program and its type, that the lists, the environment groups and the variables
-used exist, that each *start* begins with an absolute path, that every regular expression compiles, and that no plain
-program is the client itself. It reads the files of *[vars]*; one that can't be read or matched there is a warning,
+used exist, every *arguments* table, that each *start* begins with an absolute path, that every regular expression
+compiles and uses nothing that Rust's *regex* crate lacks (such as lookaround), and that no plain program is the client
+itself. It reads the files of *[vars]*; one that can't be read or matched there is a warning,
 since the package it comes from may not be installed yet. Warnings go to standard error and don't fail the check. Run
 it after each change: the server reads the config at each start, so an error shows only when a program is started.
 

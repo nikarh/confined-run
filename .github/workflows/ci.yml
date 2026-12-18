@@ -32,7 +32,7 @@ jobs:
       - run: make check
       # Parses the example profiles, without loading them
       - run: make check-profiles
-      - run: shellcheck scripts/*.sh tests/vm/run.sh tests/vm/container.sh
+      - run: shellcheck scripts/*.sh tests/vm/run.sh tests/vm/container.sh tests/programs/*.sh
       # Every action pinned to a commit and allowed (.github/allowed-actions.txt)
       - run: scripts/check-actions.sh
       - name: Install into a folder

@@ -57,8 +57,9 @@ namespace the session made. Its paths are the real ones.
    `PATH` than the real one. The client runs in the caller's profile. It connects to the server, checks that the peer
    is in the profile `confined-run` (`SO_PEERSEC`), and sends the name, the arguments, the environment, the folder and
    its standard input, output and error.
-3. The server reads `/etc/confined-run/programs.toml`. The program has to be there, every argument has to match a
-   pattern, and only the listed variables pass. It then starts the program, whose path has a `px` rule into the
+3. The server reads `/etc/confined-run/programs.toml`. The program has to be there, its arguments have to parse
+   with the program's declared options (see [How arguments are checked](#how-arguments-are-checked)), and only the
+   listed variables pass. It then starts the program, whose path has a `px` rule into the
    program's profile in `confined-run`. Optionally the program gets a D-Bus of its own through `xdg-dbus-proxy`, which
    passes only what the config lists, and a Wayland socket that the compositor treats as sandboxed
    (`security-context-v1`, as for Flatpak).
@@ -216,7 +217,7 @@ message (it logs to its standard error, which greetd passes to the journal).
 
 ```toml
 [lists]
-page = ['(https?|file):.*', '/.*']
+pages-and-files = ['(https?|file):.*', '/.*', '[^-:][^:]*']
 
 [env.desktop]                       # variables that may pass from the caller, and their values
 WAYLAND_DISPLAY = 'wayland-\d+'
@@ -230,16 +231,20 @@ PATH = "/usr/local/bin:/usr/bin"
 
 [program.firefox]                   # the name of the link
 start = ["/usr/lib/firefox/firefox"]   # needs a px rule in the profile confined-run
-args = ["@page", "--new-window"]    # each argument has to match one, all of it
 session-bus = ["--talk=org.freedesktop.Notifications"]   # its own D-Bus, through xdg-dbus-proxy
 [program.firefox.set-env]
 PATH = "{lib}/bin:/usr/bin"         # xdg-open through the desktop portal
+[program.firefox.arguments]         # what a caller may pass
+parser = "mozilla"                  # how Firefox reads its command line
+flags = ["-new-window", "-private-window"]
+options = { "-P" = '[\w .-]+' }     # options that take a value, and what the value may be
+open = ["@pages-and-files"]         # the things to open
 ```
 
 | Key | |
 | --- | --- |
 | `start` | The command; its first word needs a `px` rule in `confined-run`. |
-| `args` | Patterns for each argument. None: no arguments. |
+| `arguments` | A table: `parser`, `flags`, `options` and `open`, below. None: no arguments. |
 | `pass-env`, `set-env` | Groups of `[env]` that pass from the caller; variables set in any case. |
 | `session-bus`, `system-bus` | A D-Bus of its own with these `xdg-dbus-proxy` rules, and a Wayland socket marked as sandboxed. |
 | `security-context` | `false`: keep the caller's Wayland socket (compositors without `security-context-v1`). |
@@ -248,7 +253,34 @@ PATH = "{lib}/bin:/usr/bin"         # xdg-open through the desktop portal
 
 Strings can use `{home}`, `{user}`, `{uid}`, `{runtime}`, `{lib}` and variables read from files (`[vars]`); lists
 can use `@name` for an entry of `[lists]`. Patterns are Python regular expressions that have to match the whole value,
-with `.` matching newlines.
+with `.` matching newlines, and without what Rust's `regex` crate lacks (lookaround, backreferences): `--check` reports
+those.
+
+### How arguments are checked
+
+The server doesn't check the caller's arguments one by one: it parses them, as the program would, then writes the
+program's command line itself. The program never gets the caller's words.
+
+```toml
+[program.code.arguments]
+parser  = "gnu"                                        # how the program reads its command line
+flags   = ["-n", "--new-window", "-w", "--wait"]       # options on their own
+options = { "--goto" = '.+', "--profile" = '[\w .-]+' } # options that take a value, and what it may be
+open    = ['(https?|file|vscode):.*', '/.*', '[^-].*', '-']   # the files, folders and links to open
+```
+
+- `parser` is one of `gnu` (getopt_long: `-nw`, `-pvalue`, `--opt=value` or `--opt value`, `--`), `chromium`
+  (`--switch=value`), `mozilla` (`-opt` or `--opt` in any case, values as the next word, no separator) and `exact`
+  (each option one word as declared, its value the next word).
+- Every option has to be declared, its value has to match its pattern, and everything else has to match one of
+  `open`. Anything else refuses the start, and the client starts the plain program.
+- The program gets `start`, then the flags and options, each value in one form it can't read another way
+  (`--profile=work`), then `--` and the things to open. A relative path gets `./`, so that no word becomes a
+  command: VS Code reads `code -- tunnel` as its command `tunnel`, but `code -- ./tunnel` opens the file.
+
+So `code -nw --profile work tunnel` starts `code -n -w --profile=work -- ./tunnel`, and `code --extensions-dir /x`
+starts the plain `code`. What each parser does exactly, and which programs it fits, is in `confined-run.toml(5)`
+under ARGUMENTS; how the real programs read that form is in [`docs/arguments.md`](docs/arguments.md).
 
 ## Examples
 
@@ -292,8 +324,10 @@ Programs and what they may get: /etc/confined-run/programs.toml. See confined-ru
     manager's profile didn't hand the server to `confined-run`. Is the profile `greetd` loaded, and greetd started in
     it (`cat /proc/$(pgrep -xo greetd)/attr/current`)?
   - `[Errno 98] Address already in use`: the launcher of an earlier session still runs; it serves this session too.
-- **`... the argument '--foo' isn't allowed, so the plain firefox starts`**: add a pattern to the program's `args`,
-  if the option can't load code or read data from elsewhere.
+- **`... the option '--foo' isn't allowed, so the plain firefox starts`** (or `the value ... of ...`, `... isn't
+  allowed to open`): add it to the program's `flags`, `options` or `open`, if it can't load code or make the program
+  read data from elsewhere. `... needs a value`, `... takes no value`: the option is in the wrong one of `flags` and
+  `options`, or the caller wrote it in a form that the program's `parser` doesn't read.
 - **`... firefox is not in /etc/confined-run/programs.toml`**: the link's name has no table, or no alias.
 - **`confined-run: firefox: ...`** and exit status 1: the server accepted the start and failed. The message says why:
   an error in the config (run `server --check`), the secret store stayed locked, the D-Bus filter or the compositor.

@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -I
 """Stands in for an app that confined-run starts with a D-Bus of its own (session-bus): uses the desktop portal through
-its filter, and xdg-open. Each argument is one thing to try."""
+its filter, and xdg-open. Each argument is one thing to try: the launcher writes the words as ./settings."""
 
 import os
 import subprocess
@@ -20,7 +20,7 @@ def call(interface, method, args, to=PORTAL):
     return bus.call_sync(*to, interface, method, args, None, Gio.DBusCallFlags.NONE, 30000, None).unpack()
 
 
-for what in sys.argv[1:]:
+for what in (word.removeprefix("./") for word in sys.argv[1:]):
     try:
         if what == "settings":
             print("SETTINGS", call("org.freedesktop.portal.Settings", "ReadOne",
