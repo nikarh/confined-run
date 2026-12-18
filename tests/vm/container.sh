@@ -22,7 +22,7 @@ cc -static -O1 -o /opt/test/reader "$VM/reader.c"
 cc -static -O1 -o /opt/test/real "$VM/real.c"
 cp "$VM"/{confinement.py,secrets.py,portal-app.py} /opt/test/
 # The systemd drop-ins, as the admin installs them. The profiles are loaded by the checks
-cp -r /usr/share/doc/confined-run/examples/systemd/. /etc/systemd/system/
+cp -R /usr/share/doc/confined-run/examples/systemd/. /etc/systemd/system/
 
 echo "Making the disk"
 cat > /etc/systemd/system/confinement.service <<-UNIT
