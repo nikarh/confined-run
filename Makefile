@@ -9,6 +9,7 @@ LICENSEDIR ?= $(PREFIX)/share/licenses/confined-run
 
 SCDOC ?= scdoc
 PYTHON ?= python3
+RUFF ?= ruff
 APPARMOR_PARSER ?= apparmor_parser
 INSTALL ?= install
 
@@ -40,6 +41,9 @@ build/examples/%: examples/% VERSION
 check:
 	$(PYTHON) -I -B -m unittest discover -s tests -t . -v
 
+lint:
+	$(RUFF) check --no-cache src/confined-run src/server src/xdg-open tests
+
 # Parses the example AppArmor profiles, without loading them
 check-profiles: $(EXAMPLES)
 	cd build/examples/apparmor.d && $(APPARMOR_PARSER) -Q -K -I . \
@@ -63,4 +67,4 @@ uninstall:
 clean:
 	rm -rf build
 
-.PHONY: all check check-profiles install uninstall clean
+.PHONY: all check lint check-profiles install uninstall clean
