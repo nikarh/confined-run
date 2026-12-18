@@ -1,0 +1,582 @@
+#!/usr/bin/python -I
+"""confined-run's launcher: starts programs in their own AppArmor profile, on request of the confined-run client.
+
+An AppArmor profile attaches to a program by the path it runs from, and any program can make a mount namespace in which
+a path leads to a file of its own. So the session's profile has no rule that leads into the profiles of the programs
+with private data: only this server's profile, confined-run, has those. The display manager starts the server in it at
+login, before anything of the session runs, and the server stays outside of any namespace the session can make. It
+takes requests from the client on the abstract socket @confined-run/<uid> and starts what
+/etc/confined-run/programs.toml allows, read again for each start. See confined-run(1) and confined-run.toml(5).
+"""
+
+import array
+import json
+import os
+import pwd
+import re
+import selectors
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tomllib
+from dataclasses import dataclass
+
+VERSION = "@VERSION@"
+LIB = "/usr/lib/confined-run"
+CONFIG = "/etc/confined-run/programs.toml"
+# The AppArmor profile the server has to run in. The client only talks to a peer with this label
+PROFILE = "confined-run"
+# What the caller may pass on to the program it started, so that a service manager can stop it
+FORWARDED = frozenset({signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT})
+# The session gets a login shell's environment, as a display manager would give it
+SESSION = ["/usr/bin/bash", "-c", '. /etc/profile; exec "$@"', "bash"]
+XDG_DBUS_PROXY = "/usr/bin/xdg-dbus-proxy"
+SYSTEM_BUS = "/run/dbus/system_bus_socket"
+
+USAGE = f"""\
+Usage: server --session <command> [<argument>...]
+       server --help | --version
+
+Runs <command> as the desktop session, and serves the requests of the confined-run client until the session ends.
+The server has to run in the AppArmor profile {PROFILE}. When it doesn't, or another server already listens for this
+user, the session starts without it, and the client starts the plain programs.
+
+Programs and what they may get: {CONFIG}. See confined-run(1) and confined-run.toml(5).
+"""
+
+# Keys of a [program.<name>] table, and the types of their values
+PROGRAM_KEYS = {
+    "start": list,
+    "plain": str,
+    "args": list,
+    "pass-env": list,
+    "set-env": dict,
+    "session-bus": list,
+    "system-bus": list,
+    "needs-unlocked-secrets": bool,
+    "security-context": bool,
+    "aliases": list,
+}
+
+
+class Refused(Exception):
+    """The request isn't allowed: the client starts the plain program instead."""
+
+
+class ConfigError(Exception):
+    """The config is wrong: the program doesn't start at all."""
+
+
+@dataclass(frozen=True)
+class User:
+    name: str
+    uid: int
+    home: str
+
+    @classmethod
+    def current(cls):
+        entry = pwd.getpwuid(os.getuid())
+        return cls(entry.pw_name, entry.pw_uid, entry.pw_dir)
+
+    @property
+    def runtime(self):
+        return f"/run/user/{self.uid}"
+
+    @property
+    def address(self):
+        """Abstract: no file that a program of the session could replace. Its profile mustn't bind it either."""
+        return f"\0confined-run/{self.uid}"
+
+
+def default_signals():
+    """Python ignores SIGPIPE and SIGXFSZ, and an exec keeps that: the session and the programs get them back. Only
+    right before an exec: the server itself writes to sockets that a caller may have closed."""
+    for number in (signal.SIGPIPE, signal.SIGXFSZ):
+        signal.signal(number, signal.SIG_DFL)
+
+
+def log(message):
+    print(f"confined-run: {message}", file=sys.stderr, flush=True)
+
+
+# The config
+
+def load_config(path=None):
+    path = path or CONFIG
+    try:
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except tomllib.TOMLDecodeError as error:
+        raise ConfigError(f"{path}: {error}") from None
+
+
+def check_program(key, program):
+    """Raises ConfigError for a key that isn't known or has a value of the wrong type."""
+    if not isinstance(program, dict):
+        raise ConfigError(f"[program.{key}] is not a table")
+    for name, value in program.items():
+        if name not in PROGRAM_KEYS:
+            raise ConfigError(f"[program.{key}]: unknown key {name}")
+        kind = PROGRAM_KEYS[name]
+        if not isinstance(value, kind):
+            raise ConfigError(f"[program.{key}]: {name} must be a {kind.__name__}")
+        items = value.values() if kind is dict else value if kind is list else []
+        if not all(isinstance(item, str) for item in items):
+            raise ConfigError(f"[program.{key}]: {name} may only have strings")
+    if not program.get("start"):
+        raise ConfigError(f"[program.{key}]: start is missing or empty")
+
+
+def find_program(config, name):
+    """The table of the program called <name>, or of the one that has it in its aliases. The first one wins."""
+    programs = config.get("program", {})
+    if not isinstance(programs, dict):
+        raise ConfigError("program is not a table")
+    for key, program in programs.items():
+        if name == key or (isinstance(program, dict) and name in program.get("aliases", [])):
+            check_program(key, program)
+            return program
+    raise Refused(f"{name} is not in {CONFIG}")
+
+
+def expand_lists(config, values):
+    """ "@name" stands for all of [lists.name]."""
+    lists = config.get("lists", {})
+    result = []
+    for value in values:
+        if value.startswith("@"):
+            if not isinstance(lists.get(value[1:]), list):
+                raise ConfigError(f"unknown list {value}: there is no {value[1:]} in [lists]")
+            result.extend(lists[value[1:]])
+        else:
+            result.append(value)
+    return result
+
+
+class Variables(dict):
+    """{home}, {user}, {uid}, {runtime}, {lib}, and those of [vars], which are only read when used."""
+
+    def __init__(self, config, user, lib=LIB):
+        super().__init__(home=user.home, user=user.name, uid=str(user.uid), runtime=user.runtime, lib=lib)
+        self.config = config.get("vars", {})
+
+    def __missing__(self, name):
+        spec = self.config.get(name)
+        if spec is None:
+            raise Refused(f"unknown variable {{{name}}}")
+        if not isinstance(spec, dict) or not all(isinstance(spec.get(k), str) for k in ("file", "match", "value")):
+            raise ConfigError(f"[vars.{name}] needs file, match and value")
+        with open(spec["file"], encoding="utf-8") as f:
+            found = re.search(spec["match"], f.read(), re.MULTILINE)
+        if not found:
+            raise Refused(f"{spec['match']} is not in {spec['file']}")
+        self[name] = re.sub(r"\{(\d+)\}", lambda m: found[int(m[1])] or "", spec["value"])
+        return self[name]
+
+    def expand(self, value):
+        return re.sub(r"\{([a-z_]+)\}", lambda m: self[m[1]], value)
+
+
+def matches(patterns, value):
+    """Whether one of the regular expressions matches all of the value."""
+    return any(re.fullmatch(p, value, re.DOTALL) for p in patterns)
+
+
+def describe(value, limit=80):
+    text = repr(value)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def command_and_environment(config, program, args, caller_env, user):
+    """The command line and the environment of the program, from the config and the request. Raises Refused."""
+    variables = Variables(config, user)
+    allowed = expand_lists(config, program.get("args", []))
+    for arg in args:
+        if not matches(allowed, arg):
+            raise Refused(f"the argument {describe(arg)} isn't allowed")
+    defaults = config.get("defaults", {})
+    groups = config.get("env", {})
+    env = {k: variables.expand(v) for k, v in defaults.get("set-env", {}).items()}
+    for group in program.get("pass-env", defaults.get("pass-env", [])):
+        if not isinstance(groups.get(group), dict):
+            raise ConfigError(f"unknown variable group {group}: there is no [env.{group}]")
+        for name, pattern in groups[group].items():
+            env |= {k: v for k, v in caller_env.items()
+                    if re.fullmatch(name, k) and re.fullmatch(pattern, v, re.DOTALL)}
+    env |= {k: variables.expand(v) for k, v in program.get("set-env", {}).items()}
+    command = [variables.expand(word) for word in program["start"]]
+    return command + args, env, variables
+
+
+# What a program with a D-Bus of its own gets: the filter, and the compositor's mark for sandboxes
+
+def running(name, user):
+    """Whether a start of ours is still there. It keeps its process ID when it turns into the program."""
+    base = f"{user.runtime}/confined-run"
+    return any(n.rpartition("-")[0] == name and os.path.exists(f"/proc/{n.rpartition('-')[2]}")
+               for n in (os.listdir(base) if os.path.isdir(base) else []))
+
+
+def wait_for_unlocked_secrets(name, user):
+    """Waits until the default collection of the Secret Service (org.freedesktop.secrets) is unlocked. D-Bus starts the
+    service if needed, and it asks for the password. Raises RuntimeError and shows a notification when it stays locked.
+    """
+    from gi.repository import Gio, GLib  # pylint: disable=import-outside-toplevel
+
+    bus = Gio.DBusConnection.new_for_address_sync(
+        f"unix:path={user.runtime}/bus",
+        Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+    secrets, loop, unlocked = "org.freedesktop.secrets", GLib.MainLoop(), False
+
+    def call(path, interface, method, args, to=secrets):
+        return bus.call_sync(to, path, interface, method, args, None, Gio.DBusCallFlags.NONE, 60000, None).unpack()
+
+    def completed(_bus, _sender, _path, _interface, _signal, args):
+        nonlocal unlocked
+        unlocked = not args.unpack()[0]
+        loop.quit()
+
+    try:
+        service = ("/org/freedesktop/secrets", "org.freedesktop.Secret.Service")
+        collection, = call(*service, "ReadAlias", GLib.Variant("(s)", ("default",)))
+        if collection != "/":
+            _, prompt = call(*service, "Unlock", GLib.Variant("(ao)", ([collection],)))
+            unlocked = prompt == "/"
+            if not unlocked:
+                bus.signal_subscribe(secrets, "org.freedesktop.Secret.Prompt", "Completed", prompt, None,
+                                     Gio.DBusSignalFlags.NONE, completed)
+                Gio.bus_watch_name_on_connection(bus, secrets, Gio.BusNameWatcherFlags.NONE, None,
+                                                 lambda *_: loop.quit())
+                call(prompt, "org.freedesktop.Secret.Prompt", "Prompt", GLib.Variant("(s)", ("",)))
+                loop.run()
+    except GLib.Error as error:
+        log(error.message)
+    if unlocked:
+        return
+    try:
+        call("/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify", GLib.Variant(
+            "(susssasa{sv}i)", (name, 0, "dialog-password", f"{name} not started",
+                                "It only starts once the secret store is unlocked.", [], {}, -1)),
+             "org.freedesktop.Notifications")
+    except GLib.Error:
+        pass
+    raise RuntimeError(f"{name} needs the secret store unlocked")
+
+
+def private_folder(name, user):
+    """A folder for the sockets of this start. Those of programs that are gone are removed."""
+    base = f"{user.runtime}/confined-run"
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    for old in os.listdir(base):
+        if not os.path.exists(f"/proc/{old.rpartition('-')[2]}"):
+            shutil.rmtree(f"{base}/{old}", ignore_errors=True)
+    folder = f"{base}/{name}-{os.getpid()}"
+    shutil.rmtree(folder, ignore_errors=True)
+    os.mkdir(folder, mode=0o700)
+    return folder
+
+
+def filter_bus(session_rules, system_rules, folder, env, user):
+    """Starts xdg-dbus-proxy. It stops when the program, which keeps the other end of the pipe, is gone."""
+    ours, theirs = os.pipe()
+    subprocess.Popen(  # pylint: disable=consider-using-with
+        [XDG_DBUS_PROXY, f"--fd={theirs}",
+         f"unix:path={user.runtime}/bus", f"{folder}/bus", "--filter", *session_rules,
+         f"unix:path={SYSTEM_BUS}", f"{folder}/system-bus", "--filter", *system_rules],
+        env=env, pass_fds=[theirs], stdin=subprocess.DEVNULL)
+    os.close(theirs)
+    if os.read(ours, 1) != b"x":
+        raise RuntimeError("the D-Bus filter didn't start")
+    os.set_inheritable(ours, True)
+    env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={folder}/bus"
+    env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={folder}/system-bus"
+
+
+def sandboxed_display(name, folder, env, user):
+    """Asks the Wayland compositor for a socket of the program's own, whose clients it treats as sandboxed
+    (security-context-v1): sandbox engine confined-run, app_id <name>, instance_id the process ID."""
+    def message(target, opcode, body=b""):
+        return struct.pack("=IHH", target, opcode, 8 + len(body)) + body
+
+    def text(s):
+        data = s.encode() + b"\0"
+        return struct.pack("=I", len(data)) + data.ljust((len(data) + 3) & ~3, b"\0")
+
+    display, registry, synced, manager, context, done = 1, 2, 3, 4, 5, 6
+    compositor = socket.socket(socket.AF_UNIX)
+    compositor.connect(f"{user.runtime}/{env['WAYLAND_DISPLAY']}")
+    buffer = b""
+
+    def events(until):
+        """Events up to the answer to the sync request "until"."""
+        nonlocal buffer
+        while True:
+            while len(buffer) >= 8:
+                target, opcode, size = struct.unpack_from("=IHH", buffer)
+                if len(buffer) < size:
+                    break
+                body, buffer = buffer[8:size], buffer[size:]
+                if target == display and opcode == 0:
+                    raise RuntimeError(f"the compositor refused the sandbox: {body[12:]!r}")
+                if target == until:
+                    return
+                yield target, opcode, body
+            data = compositor.recv(65536)
+            if not data:
+                raise RuntimeError("the compositor closed the connection")
+            buffer += data
+
+    compositor.sendall(message(display, 1, struct.pack("=I", registry))
+                       + message(display, 0, struct.pack("=I", synced)))
+    found = None
+    interface = b"wp_security_context_manager_v1\0"
+    for target, opcode, body in events(synced):
+        if target == registry and opcode == 0 and body[8:8 + len(interface)] == interface:
+            found = struct.unpack_from("=I", body)[0]
+    if found is None:
+        raise RuntimeError("the compositor can't mark programs as sandboxed (no security-context-v1); "
+                           "set security-context = false to start without it")
+
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(f"{folder}/wayland")
+    listener.listen(128)
+    ours, theirs = os.pipe()  # the compositor stops listening when the program, which keeps our end, is gone
+    request = (
+        message(registry, 0, struct.pack("=I", found) + text(interface[:-1].decode()) + struct.pack("=II", 1, manager))
+        + message(manager, 1, struct.pack("=I", context))
+        + message(context, 1, text("confined-run")) + message(context, 2, text(name))
+        + message(context, 3, text(str(os.getpid()))) + message(context, 4)
+        + message(display, 0, struct.pack("=I", done)))
+    compositor.sendmsg([request], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                    array.array("i", [listener.fileno(), theirs]))])
+    for _ in events(done):
+        pass
+    os.close(theirs)
+    os.set_inheritable(ours, True)
+    env["WAYLAND_DISPLAY"] = f"{folder}/wayland"
+
+
+# One start, in a process of its own that turns into the program
+
+def send(connection, **message):
+    try:
+        connection.send(json.dumps(message).encode())
+    except OSError:
+        pass  # the caller is gone, the program starts anyway
+
+
+def start(connection, request, fds, user):
+    """Runs in the child. Never returns."""
+    # The server's log stays the log; the caller's terminal is for the program. Not inherited by the program
+    sys.stderr = open(os.dup(2), "w", buffering=1, encoding="utf-8", errors="replace")
+    name = None
+    try:
+        os.setsid()
+        for target, fd in zip((0, 1, 2), fds, strict=False):
+            os.dup2(fd, target)
+        for fd in fds:
+            if fd > 2:
+                os.close(fd)
+        try:
+            os.chdir(request.get("cwd") or user.home)
+        except (OSError, TypeError):
+            os.chdir(user.home)
+        name = os.path.basename(str(request["program"]))
+        args = [str(a) for a in request.get("args", [])]
+        caller_env = {str(k): str(v) for k, v in request.get("env", {}).items()}
+        config = load_config()
+        program = find_program(config, name)
+        command, env, variables = command_and_environment(config, program, args, caller_env, user)
+
+        if "session-bus" in program:
+            marked = program.get("security-context", True)
+            if marked and "WAYLAND_DISPLAY" not in env:
+                raise RuntimeError("WAYLAND_DISPLAY is missing or unusual")
+            if program.get("needs-unlocked-secrets") and not running(name, user):
+                wait_for_unlocked_secrets(name, user)
+            folder = private_folder(name, user)
+            filter_bus([variables.expand(r) for r in expand_lists(config, program["session-bus"])],
+                       [variables.expand(r) for r in expand_lists(config, program.get("system-bus", []))],
+                       folder, env, user)
+            if marked:
+                sandboxed_display(name, folder, env, user)
+    except Refused as reason:
+        send(connection, refused=str(reason))
+        os._exit(0)
+    except Exception as error:  # pylint: disable=broad-except
+        log(f"{name or request.get('program')}: {error}")
+        send(connection, error=str(error))
+        os._exit(1)
+
+    send(connection, started=os.getpid())
+    log(f"{name} started ({os.getpid()})")
+    default_signals()
+    try:
+        os.execve(command[0], command, env)
+    except OSError as error:
+        log(f"{name}: {command[0]}: {error}")
+        os.write(2, f"confined-run: {name}: {command[0]}: {error.strerror}\n".encode())
+        os._exit(127)
+
+
+# The server
+
+class Server:
+    def __init__(self, listener, user):
+        self.listener = listener
+        self.user = user
+        self.selector = selectors.DefaultSelector()
+        self.starts = {}  # process ID -> connection, or None when the caller is gone
+        wakeup, self.wakeup_writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        signal.set_wakeup_fd(self.wakeup_writer)
+        signal.signal(signal.SIGCHLD, lambda *_: None)
+        self.selector.register(listener, selectors.EVENT_READ, ("accept", None))
+        self.selector.register(wakeup, selectors.EVENT_READ, ("children", wakeup))
+
+    def run(self):
+        while True:
+            for key, _ in self.selector.select():
+                kind, data = key.data
+                try:
+                    getattr(self, kind)(key.fileobj, data)
+                except Exception as error:  # pylint: disable=broad-except
+                    log(f"{kind}: {error!r}")
+
+    def accept(self, listener, _):
+        connection, _ = listener.accept()
+        _, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if uid != self.user.uid:
+            connection.close()
+            return
+        connection.setblocking(False)
+        self.selector.register(connection, selectors.EVENT_READ, ("request", None))
+
+    def request(self, connection, _):
+        """The first message: what to start. It comes at once: a socket of packets."""
+        self.selector.unregister(connection)
+        try:
+            data, ancillary, flags, _ = connection.recvmsg(1 << 20, socket.CMSG_SPACE(3 * 4))
+        except BlockingIOError:
+            self.selector.register(connection, selectors.EVENT_READ, ("request", None))
+            return
+        fds = array.array("i")
+        for level, kind, payload in ancillary:
+            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                fds.frombytes(payload[:len(payload) - len(payload) % fds.itemsize])
+        try:
+            if not data or flags & socket.MSG_TRUNC:
+                raise ValueError("no request, or a too long one")
+            request = json.loads(data)
+            if not isinstance(request, dict):
+                raise ValueError("not a request")
+            pid = os.fork()
+            if pid == 0:
+                signal.set_wakeup_fd(-1)
+                signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+                connection.setblocking(True)
+                start(connection, request, list(fds), self.user)
+        except Exception:
+            connection.close()
+            raise
+        finally:
+            for fd in fds:
+                os.close(fd)
+        self.starts[pid] = connection
+        self.selector.register(connection, selectors.EVENT_READ, ("caller", pid))
+
+    def caller(self, connection, pid):
+        """Later messages: a signal for the program."""
+        try:
+            data = connection.recv(4096)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b""
+        if not data:
+            self.selector.unregister(connection)
+            connection.close()
+            self.starts[pid] = None
+            return
+        number = json.loads(data).get("kill")
+        if number in FORWARDED:
+            os.kill(pid, number)
+
+    def children(self, wakeup, _):
+        os.read(wakeup, 4096)
+        while True:
+            try:
+                pid, status = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if pid == 0:
+                return
+            connection = self.starts.pop(pid, None)
+            if connection is not None:
+                if os.WIFSIGNALED(status):
+                    send(connection, signal=os.WTERMSIG(status))
+                else:
+                    send(connection, exit=os.waitstatus_to_exitcode(status))
+                self.selector.unregister(connection)
+                connection.close()
+
+
+def current_label():
+    """This process's AppArmor label, without its mode. The AppArmor file first: with stacked security modules
+    /proc/self/attr/current is the one of the first module."""
+    for path in ("/proc/self/attr/apparmor/current", "/proc/self/attr/current"):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.read().strip("\0\n ").split(" ")[0]
+        except OSError:
+            continue
+    return "unconfined"
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv in (["--help"], ["-h"]):
+        print(USAGE, end="")
+        return
+    if argv == ["--version"]:
+        print(f"confined-run {VERSION}")
+        return
+    if argv[:1] != ["--session"] or len(argv) < 2:
+        print(USAGE, end="", file=sys.stderr)
+        sys.exit(2)
+    session = [*SESSION, *argv[1:]]
+    # Whatever goes wrong here, the session starts: without the launcher the client starts the plain programs
+    try:
+        user = User.current()
+        label = current_label()
+        if label != PROFILE:
+            raise RuntimeError(f"in the AppArmor profile {label}, not {PROFILE}")
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+        # Taken when the launcher of an earlier session is still there: its programs are started by that one
+        listener.bind(user.address)
+        listener.listen(64)
+    except Exception as error:  # pylint: disable=broad-except
+        log(f"{error}: the session starts without the launcher")
+        default_signals()
+        os.execv(session[0], session)
+    parent = os.getpid()
+    if os.fork() != 0:
+        # The session keeps the process that the display manager waits for. Its profile has to change on this exec
+        listener.close()
+        default_signals()
+        os.execv(session[0], session)
+
+    # Ends with the session
+    import ctypes  # pylint: disable=import-outside-toplevel
+    ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    if os.getppid() != parent:
+        sys.exit(0)
+    os.chdir("/")
+    log("ready")
+    Server(listener, user).run()
+
+
+if __name__ == "__main__":
+    main()
