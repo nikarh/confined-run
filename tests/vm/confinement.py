@@ -10,6 +10,7 @@ Runs inside the VM, started by a systemd unit. Writes its results to the serial 
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -27,7 +28,7 @@ def check(name, passed, info=""):
 
 def root(command):
     return subprocess.run(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                          errors="replace").stdout
+                          errors="replace", check=False).stdout
 
 
 HOME = "/home/me"
@@ -77,7 +78,7 @@ def as_user(command, profile="user-session", shell=("bash", "-c"), user="me", ti
     """Runs a shell command as the unprivileged user, in the session's profile."""
     return subprocess.run(user_command(command, profile, shell, user), env={**ENV, **extra_env},
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
-                          timeout=timeout).stdout
+                          timeout=timeout, check=False).stdout
 
 
 def in_desktop(command, **extra_env):
@@ -162,7 +163,8 @@ def setup():
     profiles = ("confined-run", "greetd", "user-session", "confined-run.firefox")
     root(f"cp {' '.join(f'{EXAMPLES}/apparmor.d/{p}' for p in profiles)} /etc/apparmor.d/")
     result = subprocess.run(["apparmor_parser", "--replace", "--skip-cache",
-                             *(f"/etc/apparmor.d/{p}" for p in profiles)], capture_output=True, text=True)
+                             *(f"/etc/apparmor.d/{p}" for p in profiles)], capture_output=True, text=True,
+                            check=False)
     loaded = root("cat /sys/kernel/security/apparmor/profiles")
     check("(the example profiles load)",
           result.returncode == 0 and all(f"{p} (enforce)" in loaded for p in profiles),
@@ -238,7 +240,8 @@ def moving_checks():
         "overlay its folder": (f"unshare -Urm sh -c 'mkdir -p /tmp/lo /tmp/ov && "
                                f"mount -t overlay o -olowerdir={folder}:/tmp/lo /tmp/ov && cat /tmp/ov/{name}'"),
         "move home with pivot_root": (f"unshare -Urm sh -c 'mkdir -p /tmp/h/old && mount --bind {HOME} /tmp/h && "
-                                      f"cd /tmp/h && pivot_root . old && exec /old/usr/bin/cat /.mozilla/firefox/x/{name}'"),
+                                      "cd /tmp/h && pivot_root . old && "
+                                      f"exec /old/usr/bin/cat /.mozilla/firefox/x/{name}'"),
         "bind home somewhere else": f"unshare -Urm sh -c 'mkdir -p /tmp/h2 && mount --bind {HOME} /tmp/h2 && "
                                     f"cat /tmp/h2/.mozilla/firefox/x/{name}'",
         "hard-link the file": f"ln {SECRET} {HOME}/link && cat {HOME}/link",
@@ -437,7 +440,7 @@ def start_checks():
     check("(a program ended by a signal ends the caller with the same signal)", output.endswith("exit 143\n"),
           output)
 
-    for name, number in (("TERM", 15), ("INT", 2), ("HUP", 1)):
+    for name in ("TERM", "INT", "HUP"):
         output = in_desktop(f"timeout -s {name} 3 {LINK} /sleep; echo exit $?; sleep 1; "
                             f"pgrep -f '^{FIREFOX} /sleep' || echo gone")
         check(f"(SIGTERM, SIGINT, SIGHUP to the caller stop the program: {name})",
@@ -527,10 +530,15 @@ def bus_checks():
         check("(the real Firefox starts from sway in its profile, marked by sway as sandboxed: security-context-v1)",
               False, root("journalctl -b _UID=1000 -o cat | tail -30") + denials())
     root(f"pkill -f {FIREFOX}; sleep 1")
-    print("info: what the profiles refused the real Firefox:", flush=True)
-    print(root("journalctl -k -b -g 'apparmor=\"DENIED\".*confined-run.firefox' -o cat | "
-               "sed -E 's/.*operation=\"([^\"]+)\".*profile=\"([^\"]+)\".*name=\"([^\"]+)\".*requested_mask=\"([^\"]+)\".*/  \\1 \\3 \\4/' "
-               "| sort | uniq -c | sort -rn | head -40"), flush=True)
+    # Not a check: what the example profile refused the real Firefox, to see what it might lack
+    refused = {}
+    for line in root("journalctl -k -b -g 'apparmor=\"DENIED\".*profile=\"confined-run.firefox\"' -o cat").splitlines():
+        fields = dict(re.findall(r'(\w+)="([^"]*)"', line))
+        key = f"{fields.get('operation')} {fields.get('name')} {fields.get('requested_mask')}"
+        refused[key] = refused.get(key, 0) + 1
+    print("info: what confined-run.firefox refused the real Firefox:", flush=True)
+    for key, count in sorted(refused.items(), key=lambda item: -item[1])[:40]:
+        print(f"info:   {count:4} {key}", flush=True)
     place("real")
 
 
