@@ -1,4 +1,7 @@
 version: 2
+# Every update waits a week after its release before it's proposed (cooldown): a compromised release of an action is
+# usually found and pulled within days. The programs have no dependencies of their own to update (Python and its
+# standard library, PyGObject and xdg-dbus-proxy come from the system).
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -8,6 +11,5 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
-    # A new action release waits a week before it's proposed: bad releases are usually pulled by then.
     cooldown:
       default-days: 7
