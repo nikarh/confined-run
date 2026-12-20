@@ -341,9 +341,10 @@ Programs and what they may get: /etc/confined-run/programs.toml. See confined-ru
 
 ## Verify downloads
 
-Each release has `confined-run.tar.gz` (the source, which `make install` builds), `confined-run.pkg.tar.zst` (the Arch
-Linux package, built from it), `SHA256SUMS` and its GPG signature `SHA256SUMS.asc`, signed by "confined-run releases"
-(`EC129CD6B65C736865D6F16BE3D462A9706E1AAB`, ed25519). The public key is [`docs/signing-key.asc`](docs/signing-key.asc).
+Each release has `confined-run.tar.gz` (the source, which `make install` builds), its SBOM
+`confined-run.tar.gz.spdx.json`, `confined-run.pkg.tar.zst` (the Arch Linux package, built from it), `SHA256SUMS` and
+its GPG signature `SHA256SUMS.asc`, signed by "confined-run releases" (`EC129CD6B65C736865D6F16BE3D462A9706E1AAB`,
+ed25519). The public key is [`docs/signing-key.asc`](docs/signing-key.asc).
 
 ```sh
 base=https://github.com/nikarh/confined-run/releases/latest/download
@@ -351,6 +352,14 @@ curl -fLO "$base/confined-run.tar.gz" -fLO "$base/SHA256SUMS" -fLO "$base/SHA256
 curl -fsSL https://raw.githubusercontent.com/nikarh/confined-run/main/docs/signing-key.asc | gpg --import
 gpg --verify SHA256SUMS.asc SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
+```
+
+The archive and the package also have attestations signed with GitHub's Sigstore identity of the Publish workflow,
+which say which commit and which run built them (and, for the archive, its SBOM):
+
+```sh
+gh attestation verify confined-run.tar.gz -R nikarh/confined-run
+gh attestation verify confined-run.tar.gz -R nikarh/confined-run --predicate-type https://spdx.dev/Document/v2.3
 ```
 
 ## Development
